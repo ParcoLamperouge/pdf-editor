@@ -495,6 +495,7 @@ button {
   min-block-size: 0;
   background: var(--color-paper);
   border-inline-end: var(--rule-hair) solid var(--color-rule);
+  contain: layout style paint;
 }
 
 .sidebar-header {
@@ -521,6 +522,9 @@ button {
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
   padding: var(--space-md);
+}
+
+.thumb-virtual-track {
   display: flex;
   flex-direction: column;
   gap: var(--space-md);
@@ -660,6 +664,7 @@ button {
   min-block-size: 0;
   min-inline-size: 0;
   background: var(--color-canvas-desk);
+  contain: layout style paint;
 }
 
 .canvas-scroll {
@@ -722,7 +727,15 @@ button {
   color: var(--color-ink-2);
 }
 
-/* Interactive overlay layer */
+/* Static committed redactions & drawings layer */
+.static-edits-canvas {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  pointer-events: none;
+}
+
+/* Interactive transient overlay layer */
 .overlay-canvas {
   position: absolute;
   inset: 0;

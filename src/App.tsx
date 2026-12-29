@@ -23,12 +23,18 @@ import type { PDFDocumentProxy } from 'pdfjs-dist';
 import type { BatchProgress } from './components/BatchEraseDialog';
 import { BatchEraseDialog } from './components/BatchEraseDialog';
 import { ExportDialog } from './components/ExportDialog';
-import { PageThumbnail } from './components/PageThumbnail';
 import { PdfWorkspaceCanvas } from './components/PdfWorkspaceCanvas';
+import { VirtualThumbnailList } from './components/VirtualThumbnailList';
 import { WelcomeScreen } from './components/WelcomeScreen';
 import type { ExportProgress } from './pdf/exportPdf';
 import { exportRedactedPdf, triggerPdfDownload } from './pdf/exportPdf';
-import { extractPageElements, loadPdfFromBytes } from './pdf/pdfService';
+import {
+  disposePdfResources,
+  extractPageElements,
+  isAbortOrCancelError,
+  loadPdfFromSource,
+  setSchedulerActivePage,
+} from './pdf/pdfService';
 import { generateSamplePdf } from './pdf/samplePdf';
 import type {
   BatchAnchor,
@@ -45,6 +51,7 @@ import type {
 } from './types/editor';
 import {
   EMPTY_PAGE_EDITS,
+  EMPTY_PDF_ELEMENTS,
   PAINT_PRESETS,
   createId,
   hasPageModifications,
@@ -61,24 +68,6 @@ type EditsMap = Record<number, PageEdits>;
 
 const MAX_HISTORY = 80;
 
-function cloneEditsMap(map: EditsMap): EditsMap {
-  const next: EditsMap = {};
-  for (const [k, v] of Object.entries(map)) {
-    next[Number(k)] = {
-      deleted: v.deleted,
-      deletedElementIds: [...v.deletedElementIds],
-      deletedElementBatches: v.deletedElementBatches ? { ...v.deletedElementBatches } : undefined,
-      erasedRegions: v.erasedRegions.map((r) => ({ ...r, bbox: { ...r.bbox } })),
-      drawings: v.drawings.map((d) => ({
-        ...d,
-        points: d.points ? d.points.map((p) => ({ ...p })) : undefined,
-        rect: d.rect ? { ...d.rect } : undefined,
-      })),
-    };
-  }
-  return next;
-}
-
 function countBatchAffectedPages(map: EditsMap, batchId: string): number {
   let count = 0;
   for (const edits of Object.values(map)) {
@@ -93,7 +82,8 @@ function countBatchAffectedPages(map: EditsMap, batchId: string): number {
   return count;
 }
 
-function purgeBatchFromEdits(map: EditsMap, batchId: string): void {
+function purgeBatchFromEdits(map: EditsMap, batchId: string): boolean {
+  let anyChanged = false;
   for (const key of Object.keys(map)) {
     const pageNo = Number(key);
     const cur = map[pageNo];
@@ -127,6 +117,7 @@ function purgeBatchFromEdits(map: EditsMap, batchId: string): void {
     }
 
     if (touched) {
+      anyChanged = true;
       map[pageNo] = {
         ...cur,
         deletedElementIds: nextElementIds,
@@ -135,6 +126,7 @@ function purgeBatchFromEdits(map: EditsMap, batchId: string): void {
       };
     }
   }
+  return anyChanged;
 }
 
 function defaultOutputName(originalName: string): string {
@@ -144,7 +136,6 @@ function defaultOutputName(originalName: string): string {
 
 export default function App() {
   const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
-  const [sourceBytes, setSourceBytes] = useState<Uint8Array | null>(null);
   const [docName, setDocName] = useState('');
   const [pages, setPages] = useState<PageMeta[]>([]);
   const [activePage, setActivePage] = useState(1);
@@ -153,8 +144,15 @@ export default function App() {
   const [extractingPage, setExtractingPage] = useState<number | null>(null);
 
   const [editsByPage, setEditsByPage] = useState<EditsMap>({});
+  const editsByPageRef = useRef<EditsMap>({});
+  editsByPageRef.current = editsByPage;
+
   const [historyPast, setHistoryPast] = useState<EditsMap[]>([]);
   const [historyFuture, setHistoryFuture] = useState<EditsMap[]>([]);
+  const historyPastRef = useRef<EditsMap[]>([]);
+  historyPastRef.current = historyPast;
+  const historyFutureRef = useRef<EditsMap[]>([]);
+  historyFutureRef.current = historyFuture;
 
   const [tool, setTool] = useState<ToolMode>('delete-element');
   const [paintColor, setPaintColor] = useState('#111111');
@@ -184,7 +182,10 @@ export default function App() {
   const scrollAreaRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const toolbarRef = useRef<HTMLDivElement | null>(null);
-  const loadingTaskRef = useRef<Awaited<ReturnType<typeof loadPdfFromBytes>>['loadingTask'] | null>(null);
+  const loadingTaskRef = useRef<Awaited<ReturnType<typeof loadPdfFromSource>>['loadingTask'] | null>(null);
+  const getSourceBytesRef = useRef<(() => Promise<Uint8Array>) | null>(null);
+  const pdfDocRef = useRef<PDFDocumentProxy | null>(null);
+  pdfDocRef.current = pdfDoc;
 
   const activeEraseFill = eraseFillMode === 'custom' ? customEraseColor : eraseFillMode;
 
@@ -199,60 +200,80 @@ export default function App() {
     }, 2400);
   }, []);
 
+  /**
+   * O(1) structural-sharing edit commit: shallow-clones only the top-level page dictionary
+   * while unmodified PageEdits & historical stroke point arrays share immutable references.
+   */
   const commitEdits = useCallback(
-    (updater: (prev: EditsMap) => EditsMap) => {
-      setEditsByPage((current) => {
-        const snapshot = cloneEditsMap(current);
-        const next = updater(cloneEditsMap(current));
-        setHistoryPast((past) => [...past.slice(-(MAX_HISTORY - 1)), snapshot]);
-        setHistoryFuture([]);
-        return next;
-      });
+    (updater: (draft: EditsMap) => EditsMap | null) => {
+      const current = editsByPageRef.current;
+      const draft: EditsMap = { ...current };
+      const next = updater(draft);
+      if (!next || next === current) return;
+
+      editsByPageRef.current = next;
+      setEditsByPage(next);
+      setHistoryPast((past) =>
+        past.length >= MAX_HISTORY
+          ? [...past.slice(-(MAX_HISTORY - 1)), current]
+          : [...past, current]
+      );
+      setHistoryFuture([]);
     },
     []
   );
 
   const handleUndo = useCallback(() => {
+    const past = historyPastRef.current;
+    if (past.length === 0) return;
+    const previous = past[past.length - 1];
+    const current = editsByPageRef.current;
+
     setBatchAnchor(null);
-    setHistoryPast((past) => {
-      if (past.length === 0) return past;
-      const previous = past[past.length - 1];
-      setEditsByPage((current) => {
-        setHistoryFuture((fut) => [cloneEditsMap(current), ...fut.slice(0, MAX_HISTORY - 1)]);
-        return previous;
-      });
-      notify('已撤销上一步操作');
-      return past.slice(0, -1);
-    });
+    editsByPageRef.current = previous;
+    setEditsByPage(previous);
+    setHistoryPast(past.slice(0, -1));
+    setHistoryFuture((fut) => [current, ...fut.slice(0, MAX_HISTORY - 1)]);
+    notify('已撤销上一步操作');
   }, [notify]);
 
   const handleRedo = useCallback(() => {
+    const future = historyFutureRef.current;
+    if (future.length === 0) return;
+    const next = future[0];
+    const current = editsByPageRef.current;
+
     setBatchAnchor(null);
-    setHistoryFuture((future) => {
-      if (future.length === 0) return future;
-      const next = future[0];
-      setEditsByPage((current) => {
-        setHistoryPast((past) => [...past.slice(-(MAX_HISTORY - 1)), cloneEditsMap(current)]);
-        return next;
-      });
-      notify('已重做操作');
-      return future.slice(1);
-    });
+    editsByPageRef.current = next;
+    setEditsByPage(next);
+    setHistoryFuture(future.slice(1));
+    setHistoryPast((past) =>
+      past.length >= MAX_HISTORY
+        ? [...past.slice(-(MAX_HISTORY - 1)), current]
+        : [...past, current]
+    );
+    notify('已重做操作');
   }, [notify]);
 
-  const openPdfBytes = useCallback(
-    async (bytes: Uint8Array, name: string) => {
+  const openPdfSource = useCallback(
+    async (source: Blob | Uint8Array, name: string) => {
       setLoadingPdf(true);
       setLoadError(null);
       try {
+        if (pdfDocRef.current) {
+          disposePdfResources(pdfDocRef.current);
+        }
         if (loadingTaskRef.current) {
           await loadingTaskRef.current.destroy().catch(() => undefined);
           loadingTaskRef.current = null;
         }
-        const loaded = await loadPdfFromBytes(bytes);
+        const loaded = await loadPdfFromSource(source);
         loadingTaskRef.current = loaded.loadingTask;
+        getSourceBytesRef.current = loaded.getSourceBytes;
+        setSchedulerActivePage(loaded.doc, 1);
+
+        editsByPageRef.current = {};
         setPdfDoc(loaded.doc);
-        setSourceBytes(loaded.bytes);
         setDocName(name);
         setPages(loaded.pages);
         setActivePage(1);
@@ -265,17 +286,22 @@ export default function App() {
         setBatchError(null);
         setTool('delete-element');
 
-        // Calculate comfortable fit zoom so most of the first page is visible right away
         const firstPage = loaded.pages[0];
         if (firstPage) {
           const availW = Math.max(360, window.innerWidth - 280);
           const availH = Math.max(420, window.innerHeight - 190);
-          const fit = Math.max(0.6, Math.min(1.2, availW / firstPage.widthPt, availH / firstPage.heightPt));
+          const fit = Math.max(
+            0.6,
+            Math.min(1.2, availW / firstPage.widthPt, availH / firstPage.heightPt)
+          );
           setZoom(Math.round(fit * 20) / 20);
         }
         notify(`已载入「${name}」（共 ${loaded.pages.length} 页）`);
       } catch (err) {
-        const message = err instanceof Error ? err.message : 'PDF 文件解析失败，请确认文件未损坏且未被强加密。';
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'PDF 文件解析失败，请确认文件未损坏且未被强加密。';
         setLoadError(message);
       } finally {
         setLoadingPdf(false);
@@ -290,10 +316,10 @@ export default function App() {
         setLoadError('请选择扩展名为 .pdf 的文件。');
         return;
       }
-      const buffer = await file.arrayBuffer();
-      await openPdfBytes(new Uint8Array(buffer), file.name);
+      // Pass File (Blob) directly without creating duplicate 77MB+ byte copies in main-thread heap
+      await openPdfSource(file, file.name);
     },
-    [openPdfBytes]
+    [openPdfSource]
   );
 
   const handleOpenSample = useCallback(async () => {
@@ -301,31 +327,45 @@ export default function App() {
     setLoadError(null);
     try {
       const sample = await generateSamplePdf();
-      await openPdfBytes(sample, '示例合同-待脱敏.pdf');
+      await openPdfSource(sample, '示例合同-待脱敏.pdf');
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : '生成示例 PDF 失败');
       setLoadingPdf(false);
     }
-  }, [openPdfBytes]);
+  }, [openPdfSource]);
 
-  // Lazy-extract selectable text & image elements for the active page
+  // Keep render scheduler aware of activePage so nearby thumbnails are prioritized
   useEffect(() => {
-    if (!pdfDoc || !activePage) return;
-    if (elementsByPage[activePage]) return;
+    if (pdfDoc) {
+      setSchedulerActivePage(pdfDoc, activePage);
+    }
+  }, [pdfDoc, activePage]);
 
-    let cancelled = false;
+  // Lazy-extract selectable text & image elements for the active page (scheduled AFTER main canvas paint)
+  useEffect(() => {
+    if (!pdfDoc || !activePage) return undefined;
+    if (elementsByPage[activePage]) return undefined;
+
+    const controller = new AbortController();
     setExtractingPage(activePage);
-    extractPageElements(pdfDoc, activePage)
+    extractPageElements(pdfDoc, activePage, { signal: controller.signal })
       .then((els) => {
-        if (cancelled) return;
-        setElementsByPage((prev) => ({ ...prev, [activePage]: els }));
+        if (controller.signal.aborted) return;
+        setElementsByPage((prev) => (prev[activePage] ? prev : { ...prev, [activePage]: els }));
+      })
+      .catch((err) => {
+        if (!isAbortOrCancelError(err)) {
+          console.warn(`Element extraction error on page ${activePage}:`, err);
+        }
       })
       .finally(() => {
-        if (!cancelled) setExtractingPage((cur) => (cur === activePage ? null : cur));
+        if (!controller.signal.aborted) {
+          setExtractingPage((cur) => (cur === activePage ? null : cur));
+        }
       });
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [pdfDoc, activePage, elementsByPage]);
 
@@ -335,13 +375,16 @@ export default function App() {
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
+      if (pdfDocRef.current) {
+        disposePdfResources(pdfDocRef.current);
+      }
     };
   }, []);
 
   // Toolbar roving-tabindex fallback when native focusgroup is unsupported
   useEffect(() => {
     const bar = toolbarRef.current;
-    if (!bar || 'focusGroup' in HTMLElement.prototype) return;
+    if (!bar || 'focusGroup' in HTMLElement.prototype) return undefined;
 
     const getItems = () =>
       Array.from(bar.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'));
@@ -386,12 +429,12 @@ export default function App() {
   }, [pdfDoc]);
 
   const currentMeta = useMemo(
-    () => pages.find((p) => p.pageNumber === activePage) ?? null,
+    () => (activePage >= 1 && activePage <= pages.length ? pages[activePage - 1] : null),
     [pages, activePage]
   );
 
   const currentEdits = editsByPage[activePage] ?? EMPTY_PAGE_EDITS;
-  const currentElements = elementsByPage[activePage] ?? [];
+  const currentElements = elementsByPage[activePage] ?? EMPTY_PDF_ELEMENTS;
 
   // Dismiss floating batch prompt when changing page or leaving erase tools
   useEffect(() => {
@@ -439,7 +482,7 @@ export default function App() {
 
   // Global keyboard shortcuts
   useEffect(() => {
-    if (!pdfDoc) return;
+    if (!pdfDoc) return undefined;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (
@@ -499,31 +542,40 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [pdfDoc, exportOpen, batchDialogOpen, pages.length, handleUndo, handleRedo, handleFitWidth]);
 
+  const handleSelectPage = useCallback((pageNumber: number) => {
+    setActivePage(pageNumber);
+  }, []);
+
   // Page & element edit actions
   const togglePageDeleted = useCallback(
     (pageNumber: number) => {
       if (pageNumber === activePage) {
         setBatchAnchor(null);
       }
+      let nextDeletedState = false;
       commitEdits((prev) => {
-        const cur = prev[pageNumber] ?? { ...EMPTY_PAGE_EDITS };
-        const nextDeleted = !cur.deleted;
-        prev[pageNumber] = { ...cur, deleted: nextDeleted };
-        notify(nextDeleted ? `已标记删除第 ${pageNumber} 页` : `已恢复第 ${pageNumber} 页`);
+        const cur = prev[pageNumber] ?? EMPTY_PAGE_EDITS;
+        nextDeletedState = !cur.deleted;
+        prev[pageNumber] = { ...cur, deleted: nextDeletedState };
         return prev;
       });
+      notify(nextDeletedState ? `已标记删除第 ${pageNumber} 页` : `已恢复第 ${pageNumber} 页`);
     },
     [commitEdits, notify, activePage]
   );
+
+  const handleRestoreActivePage = useCallback(() => {
+    togglePageDeleted(activePage);
+  }, [togglePageDeleted, activePage]);
 
   const deleteElements = useCallback(
     (items: PdfElement[]) => {
       if (items.length === 0) return;
       commitEdits((prev) => {
-        const cur = prev[activePage] ?? { ...EMPTY_PAGE_EDITS };
+        const cur = prev[activePage] ?? EMPTY_PAGE_EDITS;
         const existing = new Set(cur.deletedElementIds);
         const toAdd = items.map((el) => el.id).filter((id) => !existing.has(id));
-        if (toAdd.length === 0) return prev;
+        if (toAdd.length === 0) return null;
         prev[activePage] = {
           ...cur,
           deletedElementIds: [...cur.deletedElementIds, ...toAdd],
@@ -545,21 +597,24 @@ export default function App() {
 
   const restoreElement = useCallback(
     (elementId: string) => {
-      const batchId = editsByPage[activePage]?.deletedElementBatches?.[elementId];
+      const currentMap = editsByPageRef.current;
+      const batchId = currentMap[activePage]?.deletedElementBatches?.[elementId];
       if (batchId) {
-        const affectedPages = countBatchAffectedPages(editsByPage, batchId);
+        const affectedPages = countBatchAffectedPages(currentMap, batchId);
         commitEdits((prev) => {
-          purgeBatchFromEdits(prev, batchId);
-          return prev;
+          const changed = purgeBatchFromEdits(prev, batchId);
+          return changed ? prev : null;
         });
         setBatchAnchor(null);
         notify(`已恢复该批次在 ${affectedPages} 页的清除`);
         return;
       }
 
-      const targetEl = (elementsByPage[activePage] ?? []).find((el) => el.id === elementId);
+      const targetEl = (elementsByPage[activePage] ?? EMPTY_PDF_ELEMENTS).find(
+        (el) => el.id === elementId
+      );
       commitEdits((prev) => {
-        const cur = prev[activePage] ?? { ...EMPTY_PAGE_EDITS };
+        const cur = prev[activePage] ?? EMPTY_PAGE_EDITS;
         prev[activePage] = {
           ...cur,
           deletedElementIds: cur.deletedElementIds.filter((id) => id !== elementId),
@@ -579,13 +634,13 @@ export default function App() {
       });
       notify(targetEl ? `已恢复：${targetEl.label}` : '已恢复该元素');
     },
-    [editsByPage, activePage, elementsByPage, commitEdits, notify]
+    [activePage, elementsByPage, commitEdits, notify]
   );
 
   const addEraseRegion = useCallback(
     (region: EraseRegion) => {
       commitEdits((prev) => {
-        const cur = prev[activePage] ?? { ...EMPTY_PAGE_EDITS };
+        const cur = prev[activePage] ?? EMPTY_PAGE_EDITS;
         prev[activePage] = {
           ...cur,
           erasedRegions: [...cur.erasedRegions, region],
@@ -607,13 +662,14 @@ export default function App() {
 
   const removeEraseRegion = useCallback(
     (regionId: string) => {
-      const targetRegion = editsByPage[activePage]?.erasedRegions.find((r) => r.id === regionId);
+      const currentMap = editsByPageRef.current;
+      const targetRegion = currentMap[activePage]?.erasedRegions.find((r) => r.id === regionId);
       const batchId = targetRegion?.batchId;
       if (batchId) {
-        const affectedPages = countBatchAffectedPages(editsByPage, batchId);
+        const affectedPages = countBatchAffectedPages(currentMap, batchId);
         commitEdits((prev) => {
-          purgeBatchFromEdits(prev, batchId);
-          return prev;
+          const changed = purgeBatchFromEdits(prev, batchId);
+          return changed ? prev : null;
         });
         setBatchAnchor(null);
         notify(`已恢复该批次在 ${affectedPages} 页的清除`);
@@ -621,7 +677,7 @@ export default function App() {
       }
 
       commitEdits((prev) => {
-        const cur = prev[activePage] ?? { ...EMPTY_PAGE_EDITS };
+        const cur = prev[activePage] ?? EMPTY_PAGE_EDITS;
         prev[activePage] = {
           ...cur,
           erasedRegions: cur.erasedRegions.filter((r) => r.id !== regionId),
@@ -633,13 +689,13 @@ export default function App() {
       );
       notify('已恢复该框选区域');
     },
-    [editsByPage, activePage, commitEdits, notify]
+    [activePage, commitEdits, notify]
   );
 
   const addDrawing = useCallback(
     (item: DrawingItem) => {
       commitEdits((prev) => {
-        const cur = prev[activePage] ?? { ...EMPTY_PAGE_EDITS };
+        const cur = prev[activePage] ?? EMPTY_PAGE_EDITS;
         prev[activePage] = {
           ...cur,
           drawings: [...cur.drawings, item],
@@ -653,7 +709,7 @@ export default function App() {
   const removeDrawing = useCallback(
     (drawingId: string) => {
       commitEdits((prev) => {
-        const cur = prev[activePage] ?? { ...EMPTY_PAGE_EDITS };
+        const cur = prev[activePage] ?? EMPTY_PAGE_EDITS;
         prev[activePage] = {
           ...cur,
           drawings: cur.drawings.filter((d) => d.id !== drawingId),
@@ -668,7 +724,7 @@ export default function App() {
     if (!hasPageModifications(currentEdits)) return;
     setBatchAnchor(null);
     commitEdits((prev) => {
-      const cur = prev[activePage] ?? { ...EMPTY_PAGE_EDITS };
+      const cur = prev[activePage] ?? EMPTY_PAGE_EDITS;
       prev[activePage] = {
         ...EMPTY_PAGE_EDITS,
         deleted: cur.deleted,
@@ -677,6 +733,15 @@ export default function App() {
     });
     notify(`已清空第 ${activePage} 页的编辑`);
   }, [commitEdits, activePage, currentEdits, notify]);
+
+  const handleOpenBatchDialog = useCallback(() => {
+    setBatchError(null);
+    setBatchDialogOpen(true);
+  }, []);
+
+  const handleDismissBatchAnchor = useCallback(() => {
+    setBatchAnchor(null);
+  }, []);
 
   const handleConfirmBatchErase = useCallback(
     async (options: BatchEraseOptions) => {
@@ -730,7 +795,7 @@ export default function App() {
           }
 
           commitEdits((prev) => {
-            const srcCur = prev[anchor.sourcePage] ?? { ...EMPTY_PAGE_EDITS };
+            const srcCur = prev[anchor.sourcePage] ?? EMPTY_PAGE_EDITS;
             if (anchor.kind === 'element') {
               const nextBatches = { ...(srcCur.deletedElementBatches ?? {}) };
               for (const el of anchor.elements) {
@@ -751,7 +816,7 @@ export default function App() {
 
             for (const [pageKey, newRegion] of Object.entries(regionsToAdd)) {
               const pageNo = Number(pageKey);
-              const cur = prev[pageNo] ?? { ...EMPTY_PAGE_EDITS };
+              const cur = prev[pageNo] ?? EMPTY_PAGE_EDITS;
               prev[pageNo] = {
                 ...cur,
                 erasedRegions: [...cur.erasedRegions, newRegion],
@@ -788,7 +853,10 @@ export default function App() {
           if (cached) {
             resolvedElements[pageNo] = cached;
           } else {
-            const extracted = await extractPageElements(pdfDoc, pageNo);
+            const extracted = await extractPageElements(pdfDoc, pageNo, {
+              immediate: true,
+              cleanupAfter: pageNo !== activePage,
+            });
             newlyExtracted[pageNo] = extracted;
             resolvedElements[pageNo] = extracted;
           }
@@ -803,7 +871,7 @@ export default function App() {
         let matchedOtherElementsCount = 0;
 
         for (const pageNo of targetPages) {
-          const candidates = resolvedElements[pageNo] ?? [];
+          const candidates = resolvedElements[pageNo] ?? EMPTY_PDF_ELEMENTS;
           let matched: PdfElement[] = [];
           if (anchor.kind === 'element') {
             const seen = new Set<string>();
@@ -831,7 +899,10 @@ export default function App() {
 
         const sourceRegionMatches =
           anchor.kind === 'region' && includeSourcePageInMatch
-            ? matchElementsInRegion(anchor.bbox, resolvedElements[anchor.sourcePage] ?? [])
+            ? matchElementsInRegion(
+                anchor.bbox,
+                resolvedElements[anchor.sourcePage] ?? EMPTY_PDF_ELEMENTS
+              )
             : [];
 
         if (matchedOtherPagesCount === 0) {
@@ -842,7 +913,7 @@ export default function App() {
         }
 
         commitEdits((prev) => {
-          const srcCur = prev[anchor.sourcePage] ?? { ...EMPTY_PAGE_EDITS };
+          const srcCur = prev[anchor.sourcePage] ?? EMPTY_PAGE_EDITS;
           if (anchor.kind === 'element') {
             const nextBatches = { ...(srcCur.deletedElementBatches ?? {}) };
             for (const el of anchor.elements) {
@@ -880,7 +951,7 @@ export default function App() {
 
           for (const [pageKey, ids] of Object.entries(matchedIdsByPage)) {
             const pageNo = Number(pageKey);
-            const cur = prev[pageNo] ?? { ...EMPTY_PAGE_EDITS };
+            const cur = prev[pageNo] ?? EMPTY_PAGE_EDITS;
             const existingSet = new Set(cur.deletedElementIds);
             const nextIds = [...cur.deletedElementIds];
             const nextBatches = { ...(cur.deletedElementBatches ?? {}) };
@@ -915,7 +986,17 @@ export default function App() {
         setBatchProgress(null);
       }
     },
-    [pdfDoc, validBatchAnchor, pages, activeEraseFill, elementsByPage, editsByPage, commitEdits, notify]
+    [
+      pdfDoc,
+      validBatchAnchor,
+      pages,
+      activePage,
+      activeEraseFill,
+      elementsByPage,
+      editsByPage,
+      commitEdits,
+      notify,
+    ]
   );
 
   // Summary calculation
@@ -954,12 +1035,13 @@ export default function App() {
 
   const handleConfirmExport = useCallback(
     async (options: ExportOptions) => {
-      if (!sourceBytes || !pdfDoc) return;
+      if (!getSourceBytesRef.current || !pdfDoc) return;
       setExporting(true);
       setExportError(null);
       setExportProgress({ current: 0, total: summary.keptPages, label: '正在准备导出...' });
 
       try {
+        const sourceBytes = await getSourceBytesRef.current();
         const outputBytes = await exportRedactedPdf({
           sourceBytes,
           pdfJsDoc: pdfDoc,
@@ -980,7 +1062,7 @@ export default function App() {
         setExportProgress(null);
       }
     },
-    [sourceBytes, pdfDoc, pages, editsByPage, elementsByPage, activeEraseFill, summary.keptPages, notify]
+    [pdfDoc, pages, editsByPage, elementsByPage, activeEraseFill, summary.keptPages, notify]
   );
 
   // Welcome state when no document loaded
@@ -1346,15 +1428,18 @@ export default function App() {
         )}
 
         {/* Quick page actions pushed to end when space permits */}
-        <div className="subbar-group" style={{ marginInlineStart: isPaintTool || isEraseTool || tool === 'select' ? '12px' : 'auto' }}>
+        <div
+          className="subbar-group"
+          style={{
+            marginInlineStart:
+              isPaintTool || isEraseTool || tool === 'select' ? '12px' : 'auto',
+          }}
+        >
           {validBatchAnchor && (
             <button
               type="button"
               className="btn btn--compact btn--accent-soft"
-              onClick={() => {
-                setBatchError(null);
-                setBatchDialogOpen(true);
-              }}
+              onClick={handleOpenBatchDialog}
               title="将刚清除的位置批量应用到其他页"
             >
               <Layers size={13} aria-hidden="true" />
@@ -1374,7 +1459,7 @@ export default function App() {
           <button
             type="button"
             className={`btn btn--compact${currentEdits.deleted ? '' : ' btn--danger'}`}
-            onClick={() => togglePageDeleted(activePage)}
+            onClick={handleRestoreActivePage}
             title={currentEdits.deleted ? '恢复当前页' : '删除当前页'}
           >
             {currentEdits.deleted ? (
@@ -1401,21 +1486,16 @@ export default function App() {
               {summary.keptPages} / {summary.totalPages}
             </span>
           </div>
-          <div className="thumb-list">
-            {pages.map((meta) => (
-              <PageThumbnail
-                key={meta.pageNumber}
-                doc={pdfDoc}
-                meta={meta}
-                edits={editsByPage[meta.pageNumber] ?? EMPTY_PAGE_EDITS}
-                elements={elementsByPage[meta.pageNumber] ?? []}
-                isActive={meta.pageNumber === activePage}
-                eraseFillDefault={activeEraseFill}
-                onSelect={() => setActivePage(meta.pageNumber)}
-                onToggleDelete={() => togglePageDeleted(meta.pageNumber)}
-              />
-            ))}
-          </div>
+          <VirtualThumbnailList
+            doc={pdfDoc}
+            pages={pages}
+            editsByPage={editsByPage}
+            elementsByPage={elementsByPage}
+            activePage={activePage}
+            eraseFillDefault={activeEraseFill}
+            onSelectPage={handleSelectPage}
+            onToggleDeletePage={togglePageDeleted}
+          />
         </aside>
 
         <main className="canvas-stage">
@@ -1436,18 +1516,15 @@ export default function App() {
                   showDeletedOutlines={showDeletedOutlines}
                   batchAnchor={validBatchAnchor}
                   canBatchApply={Boolean(validBatchAnchor)}
-                  onRestorePage={() => togglePageDeleted(activePage)}
+                  onRestorePage={handleRestoreActivePage}
                   onDeleteElements={deleteElements}
                   onRestoreElement={restoreElement}
                   onAddEraseRegion={addEraseRegion}
                   onRemoveEraseRegion={removeEraseRegion}
                   onAddDrawing={addDrawing}
                   onRemoveDrawing={removeDrawing}
-                  onOpenBatchDialog={() => {
-                    setBatchError(null);
-                    setBatchDialogOpen(true);
-                  }}
-                  onDismissBatchAnchor={() => setBatchAnchor(null)}
+                  onOpenBatchDialog={handleOpenBatchDialog}
+                  onDismissBatchAnchor={handleDismissBatchAnchor}
                   onNotify={notify}
                 />
               )}
@@ -1459,15 +1536,11 @@ export default function App() {
               <span>
                 第 <strong className="status-mono">{activePage}</strong> / {summary.totalPages} 页
               </span>
-              {summary.deletedPages > 0 && (
-                <span>已删 {summary.deletedPages} 页</span>
-              )}
+              {summary.deletedPages > 0 && <span>已删 {summary.deletedPages} 页</span>}
               {summary.deletedElements + summary.erasedRegions > 0 && (
                 <span>已删 {summary.deletedElements + summary.erasedRegions} 处元素/区域</span>
               )}
-              {summary.drawings > 0 && (
-                <span>{summary.drawings} 处涂画</span>
-              )}
+              {summary.drawings > 0 && <span>{summary.drawings} 处涂画</span>}
             </div>
 
             <div className="status-group">

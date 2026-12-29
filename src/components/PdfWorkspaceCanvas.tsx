@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Layers, RotateCcw, X } from 'lucide-react';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import type {
@@ -14,14 +14,22 @@ import type {
 } from '../types/editor';
 import { createId } from '../types/editor';
 import { drawSingleItem, renderPageEdits } from '../pdf/canvasRender';
-import { renderPdfPageToCanvas } from '../pdf/pdfService';
-import { clampBBox, getDrawingBBox, hitTestDrawing, normalizeRect, pointInBBox } from '../utils/geometry';
-import { hitTestElementsByMarquee } from '../utils/batchErase';
+import { isAbortOrCancelError, renderPdfPageToCanvas } from '../pdf/pdfService';
+import type { PagePixelSnapshot } from '../utils/geometry';
+import {
+  clampBBox,
+  createPagePixelSnapshot,
+  getDrawingBBox,
+  hitTestDrawing,
+  normalizeRect,
+  pointInBBox,
+} from '../utils/geometry';
+import { ElementSpatialIndex } from '../utils/spatialIndex';
 
 type HoverTarget =
-  | { kind: 'element'; element: PdfElement; deleted: boolean; bbox: BBox; label: string }
-  | { kind: 'region'; region: EraseRegion; bbox: BBox; label: string }
-  | { kind: 'drawing'; drawing: DrawingItem; bbox: BBox; label: string };
+  | { key: string; kind: 'element'; element: PdfElement; deleted: boolean; bbox: BBox; label: string }
+  | { key: string; kind: 'region'; region: EraseRegion; bbox: BBox; label: string }
+  | { key: string; kind: 'drawing'; drawing: DrawingItem; bbox: BBox; label: string };
 
 interface PdfWorkspaceCanvasProps {
   doc: PDFDocumentProxy;
@@ -49,6 +57,11 @@ interface PdfWorkspaceCanvasProps {
   onNotify: (msg: string) => void;
 }
 
+/** Cap full-page canvas backing store at 16 MP (64 MB RGBA) and <= 8192px edge to prevent GPU/Safari OOM on large-format CAD sheets */
+const MAX_CANVAS_PIXELS = 16_777_216;
+const MAX_CANVAS_EDGE = 8192;
+const ZOOM_DEBOUNCE_MS = 90;
+
 export const PdfWorkspaceCanvas: React.FC<PdfWorkspaceCanvasProps> = ({
   doc,
   meta,
@@ -75,7 +88,11 @@ export const PdfWorkspaceCanvas: React.FC<PdfWorkspaceCanvasProps> = ({
   onNotify,
 }) => {
   const baseCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const staticEditsCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const interactionCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const pixelSnapshotRef = useRef<PagePixelSnapshot | null>(null);
+  const prevDocPageRef = useRef<{ doc: PDFDocumentProxy; page: number } | null>(null);
+
   const [renderedVersion, setRenderedVersion] = useState(0);
   const [hoverTarget, setHoverTarget] = useState<HoverTarget | null>(null);
   const [marqueeBadge, setMarqueeBadge] = useState<{ rect: BBox; count: number } | null>(null);
@@ -86,33 +103,103 @@ export const PdfWorkspaceCanvas: React.FC<PdfWorkspaceCanvasProps> = ({
   const isPointerDownRef = useRef(false);
   const isDeleteMarqueeRef = useRef(false);
   const marqueeHitsRef = useRef<PdfElement[]>([]);
+  const pendingMovePtRef = useRef<Point | null>(null);
+  const moveRafRef = useRef<number | null>(null);
 
   const cssWidth = Math.round(meta.widthPt * zoom);
   const cssHeight = Math.round(meta.heightPt * zoom);
-  const dpr = Math.min(2.5, typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1);
+  const rawDpr = Math.min(2.5, typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1);
 
-  // Render base PDF page at crisp DPR
+  const effectiveScale = useMemo(() => {
+    const desired = zoom * rawDpr;
+    const areaPt = Math.max(1, meta.widthPt * meta.heightPt);
+    const maxByArea = Math.sqrt(MAX_CANVAS_PIXELS / areaPt);
+    const maxByEdge = MAX_CANVAS_EDGE / Math.max(1, meta.widthPt, meta.heightPt);
+    return Math.max(0.25, Math.min(desired, maxByArea, maxByEdge));
+  }, [zoom, rawDpr, meta.widthPt, meta.heightPt]);
+
+  const targetW = Math.max(1, Math.round(meta.widthPt * effectiveScale));
+  const targetH = Math.max(1, Math.round(meta.heightPt * effectiveScale));
+  const effDpr = effectiveScale / Math.max(0.1, zoom);
+
+  const deletedSet = useMemo(() => new Set(edits.deletedElementIds), [edits.deletedElementIds]);
+
+  const spatialIndex = useMemo(
+    () => new ElementSpatialIndex(elements, meta.widthPt, meta.heightPt),
+    [elements, meta.widthPt, meta.heightPt]
+  );
+
+  // Pre-build cached Path2D batches in 1x page-pt coordinates for 1,000+ element hint outlines
+  const hintPaths = useMemo(() => {
+    if (typeof Path2D === 'undefined' || elements.length === 0) return null;
+    const textPath = new Path2D();
+    const imagePath = new Path2D();
+    let hasText = false;
+    let hasImage = false;
+
+    for (let i = 0; i < elements.length; i += 1) {
+      const el = elements[i];
+      if (deletedSet.has(el.id)) continue;
+      if (el.kind === 'image') {
+        imagePath.rect(el.bbox.x, el.bbox.y, el.bbox.width, el.bbox.height);
+        hasImage = true;
+      } else {
+        textPath.rect(el.bbox.x, el.bbox.y, el.bbox.width, el.bbox.height);
+        hasText = true;
+      }
+    }
+    return { textPath, imagePath, hasText, hasImage };
+  }, [elements, deletedSet]);
+
+  // Layer 0: Render base PDF page (immediate on page switch, debounced + cancellable on rapid zoom)
   useEffect(() => {
-    let cancelled = false;
     const baseCanvas = baseCanvasRef.current;
-    if (!baseCanvas) return;
+    if (!baseCanvas) return undefined;
 
-    renderPdfPageToCanvas(doc, meta.pageNumber, baseCanvas, zoom * dpr)
-      .then(() => {
-        if (!cancelled) {
-          setRenderedVersion((v) => v + 1);
-        }
+    const isSamePageZoom =
+      prevDocPageRef.current?.doc === doc &&
+      prevDocPageRef.current?.page === meta.pageNumber;
+    prevDocPageRef.current = { doc, page: meta.pageNumber };
+
+    if (!isSamePageZoom) {
+      pixelSnapshotRef.current = null;
+    }
+
+    const controller = new AbortController();
+    let timerId: number | null = null;
+
+    const startRender = () => {
+      renderPdfPageToCanvas(doc, meta.pageNumber, baseCanvas, effectiveScale, {
+        signal: controller.signal,
+        priority: 'main',
       })
-      .catch((err) => {
-        if (!cancelled) {
-          console.error('Page render error:', err);
-        }
-      });
+        .then(() => {
+          if (controller.signal.aborted) return;
+          pixelSnapshotRef.current = createPagePixelSnapshot(
+            baseCanvas,
+            meta.widthPt,
+            meta.heightPt
+          );
+          setRenderedVersion((v) => v + 1);
+        })
+        .catch((err) => {
+          if (!controller.signal.aborted && !isAbortOrCancelError(err)) {
+            console.error('Page render error:', err);
+          }
+        });
+    };
+
+    if (isSamePageZoom) {
+      timerId = window.setTimeout(startRender, ZOOM_DEBOUNCE_MS);
+    } else {
+      startRender();
+    }
 
     return () => {
-      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+      controller.abort();
     };
-  }, [doc, meta.pageNumber, zoom, dpr]);
+  }, [doc, meta.pageNumber, meta.widthPt, meta.heightPt, effectiveScale]);
 
   // Clear hover & active marquee when switching tool or page
   useEffect(() => {
@@ -120,77 +207,93 @@ export const PdfWorkspaceCanvas: React.FC<PdfWorkspaceCanvasProps> = ({
     setMarqueeBadge(null);
     isDeleteMarqueeRef.current = false;
     marqueeHitsRef.current = [];
+    pendingMovePtRef.current = null;
+    if (moveRafRef.current !== null) {
+      window.cancelAnimationFrame(moveRafRef.current);
+      moveRafRef.current = null;
+    }
   }, [tool, meta.pageNumber]);
 
-  const paintOverlay = useCallback(() => {
-    const overlay = overlayCanvasRef.current;
-    const base = baseCanvasRef.current;
-    if (!overlay) return;
+  useEffect(() => {
+    return () => {
+      if (moveRafRef.current !== null) {
+        window.cancelAnimationFrame(moveRafRef.current);
+      }
+    };
+  }, []);
 
-    const targetW = Math.max(1, Math.round(cssWidth * dpr));
-    const targetH = Math.max(1, Math.round(cssHeight * dpr));
-    if (overlay.width !== targetW || overlay.height !== targetH) {
-      overlay.width = targetW;
-      overlay.height = targetH;
+  // Layer 1: Static committed edits & element hint boxes (NEVER redrawn on pointermove!)
+  const paintStaticEdits = useCallback(() => {
+    const staticCanvas = staticEditsCanvasRef.current;
+    const base = baseCanvasRef.current;
+    if (!staticCanvas) return;
+
+    if (staticCanvas.width !== targetW || staticCanvas.height !== targetH) {
+      staticCanvas.width = targetW;
+      staticCanvas.height = targetH;
     }
 
-    const ctx = overlay.getContext('2d');
+    const ctx = staticCanvas.getContext('2d');
     if (!ctx) return;
 
-    ctx.clearRect(0, 0, overlay.width, overlay.height);
+    ctx.clearRect(0, 0, staticCanvas.width, staticCanvas.height);
 
     const scale = targetW / Math.max(1, meta.widthPt);
-    const baseCtx =
-      base && base.width > 0 ? base.getContext('2d', { willReadFrequently: true }) : null;
+    const sampleSource =
+      pixelSnapshotRef.current ??
+      (base && base.width > 0 ? base.getContext('2d') : null);
 
-    // 1. Committed redactions & drawings
-    renderPageEdits(ctx, baseCtx, elements, edits, scale, base?.width ?? targetW, base?.height ?? targetH, {
-      showDeletedOutlines: showDeletedOutlines || tool === 'delete-element',
-      defaultEraseFill: eraseFill,
-    });
-
-    // 2. Hint outlines for all deletable elements (when delete mode + toggle enabled)
-    if (tool === 'delete-element' && showElementBoxes) {
-      const deletedSet = new Set(edits.deletedElementIds);
-      ctx.save();
-      ctx.lineWidth = Math.max(1, dpr * 0.8);
-      for (const el of elements) {
-        if (deletedSet.has(el.id)) continue;
-        ctx.strokeStyle =
-          el.kind === 'image' ? 'rgba(15, 118, 110, 0.52)' : 'rgba(15, 118, 110, 0.24)';
-        ctx.setLineDash(el.kind === 'image' ? [4, 3] : []);
-        ctx.strokeRect(
-          el.bbox.x * scale,
-          el.bbox.y * scale,
-          el.bbox.width * scale,
-          el.bbox.height * scale
-        );
+    // 1. Committed redactions & user drawings
+    renderPageEdits(
+      ctx,
+      sampleSource,
+      elements,
+      edits,
+      scale,
+      base?.width ?? targetW,
+      base?.height ?? targetH,
+      {
+        showDeletedOutlines: showDeletedOutlines || tool === 'delete-element',
+        defaultEraseFill: eraseFill,
       }
-      ctx.restore();
-    }
+    );
 
-    // 3. Hovered element highlight
-    if (hoverTarget && tool === 'delete-element' && !isDeleteMarqueeRef.current) {
-      const { bbox } = hoverTarget;
+    // 2. Hint outlines for all deletable elements via 2 batched Path2D strokes
+    if (tool === 'delete-element' && showElementBoxes && elements.length > 0) {
       ctx.save();
-      if (hoverTarget.kind === 'element' && hoverTarget.deleted) {
-        ctx.fillStyle = 'rgba(15, 118, 110, 0.14)';
-        ctx.strokeStyle = 'rgba(15, 118, 110, 0.9)';
-      } else if (hoverTarget.kind === 'region') {
-        ctx.fillStyle = 'rgba(15, 118, 110, 0.14)';
-        ctx.strokeStyle = 'rgba(15, 118, 110, 0.9)';
+      if (hintPaths) {
+        ctx.scale(scale, scale);
+        ctx.lineWidth = Math.max(1, effDpr * 0.8) / scale;
+        if (hintPaths.hasText) {
+          ctx.strokeStyle = 'rgba(15, 118, 110, 0.24)';
+          ctx.setLineDash([]);
+          ctx.stroke(hintPaths.textPath);
+        }
+        if (hintPaths.hasImage) {
+          ctx.strokeStyle = 'rgba(15, 118, 110, 0.52)';
+          ctx.setLineDash([4 / scale, 3 / scale]);
+          ctx.stroke(hintPaths.imagePath);
+        }
       } else {
-        ctx.fillStyle = 'rgba(185, 28, 28, 0.14)';
-        ctx.strokeStyle = 'rgba(185, 28, 28, 0.9)';
+        ctx.lineWidth = Math.max(1, effDpr * 0.8);
+        for (const el of elements) {
+          if (deletedSet.has(el.id)) continue;
+          ctx.strokeStyle =
+            el.kind === 'image' ? 'rgba(15, 118, 110, 0.52)' : 'rgba(15, 118, 110, 0.24)';
+          ctx.setLineDash(el.kind === 'image' ? [4, 3] : []);
+          ctx.strokeRect(
+            el.bbox.x * scale,
+            el.bbox.y * scale,
+            el.bbox.width * scale,
+            el.bbox.height * scale
+          );
+        }
       }
-      ctx.lineWidth = Math.max(1.5, dpr * 1.4);
-      ctx.fillRect(bbox.x * scale, bbox.y * scale, bbox.width * scale, bbox.height * scale);
-      ctx.strokeRect(bbox.x * scale, bbox.y * scale, bbox.width * scale, bbox.height * scale);
       ctx.restore();
     }
 
-    // 3.5 Active batch-apply anchor outline so freshly erased box stays clearly identifiable
-    if (canBatchApply && batchAnchor && !isDeleteMarqueeRef.current) {
+    // 3. Active batch-apply anchor outline
+    if (canBatchApply && batchAnchor) {
       const boxes =
         batchAnchor.kind === 'element'
           ? batchAnchor.elements.map((el) => el.bbox)
@@ -198,7 +301,7 @@ export const PdfWorkspaceCanvas: React.FC<PdfWorkspaceCanvasProps> = ({
       const pad = batchAnchor.kind === 'element' ? 1.2 : 0;
       ctx.save();
       ctx.strokeStyle = 'rgba(15, 118, 110, 0.88)';
-      ctx.lineWidth = Math.max(1.5, dpr * 1.2);
+      ctx.lineWidth = Math.max(1.5, effDpr * 1.2);
       ctx.setLineDash([5, 3]);
       for (const box of boxes) {
         ctx.strokeRect(
@@ -210,121 +313,164 @@ export const PdfWorkspaceCanvas: React.FC<PdfWorkspaceCanvasProps> = ({
       }
       ctx.restore();
     }
-
-    // 4. Live drag preview
-    if (isPointerDownRef.current) {
-      if (
-        tool === 'delete-element' &&
-        isDeleteMarqueeRef.current &&
-        dragStartRef.current &&
-        dragCurrentRef.current
-      ) {
-        const rect = clampBBox(
-          normalizeRect(dragStartRef.current, dragCurrentRef.current),
-          meta.widthPt,
-          meta.heightPt
-        );
-
-        // Highlight every selected element inside the marquee
-        if (marqueeHitsRef.current.length > 0) {
-          ctx.save();
-          ctx.fillStyle = 'rgba(185, 28, 28, 0.2)';
-          ctx.strokeStyle = 'rgba(185, 28, 28, 0.95)';
-          ctx.lineWidth = Math.max(1.5, dpr * 1.4);
-          for (const el of marqueeHitsRef.current) {
-            ctx.fillRect(
-              el.bbox.x * scale,
-              el.bbox.y * scale,
-              el.bbox.width * scale,
-              el.bbox.height * scale
-            );
-            ctx.strokeRect(
-              el.bbox.x * scale,
-              el.bbox.y * scale,
-              el.bbox.width * scale,
-              el.bbox.height * scale
-            );
-          }
-          ctx.restore();
-        }
-
-        // Draw the marquee rectangle itself
-        ctx.save();
-        ctx.fillStyle = 'rgba(185, 28, 28, 0.06)';
-        ctx.fillRect(rect.x * scale, rect.y * scale, rect.width * scale, rect.height * scale);
-        ctx.strokeStyle = 'rgba(185, 28, 28, 0.85)';
-        ctx.lineWidth = Math.max(1.25, dpr);
-        ctx.setLineDash([5, 3]);
-        ctx.strokeRect(rect.x * scale, rect.y * scale, rect.width * scale, rect.height * scale);
-        ctx.restore();
-      } else if (tool === 'erase-region' && dragStartRef.current && dragCurrentRef.current) {
-        const rect = normalizeRect(dragStartRef.current, dragCurrentRef.current);
-        ctx.save();
-        ctx.fillStyle = eraseFill === 'auto' ? 'rgba(185, 28, 28, 0.15)' : eraseFill;
-        ctx.globalAlpha = eraseFill === 'auto' ? 1 : 0.72;
-        ctx.fillRect(rect.x * scale, rect.y * scale, rect.width * scale, rect.height * scale);
-        ctx.globalAlpha = 1;
-        ctx.strokeStyle = 'rgba(185, 28, 28, 0.9)';
-        ctx.lineWidth = Math.max(1.5, dpr);
-        ctx.setLineDash([5, 3]);
-        ctx.strokeRect(rect.x * scale, rect.y * scale, rect.width * scale, rect.height * scale);
-        ctx.restore();
-      } else if (tool === 'rect' && dragStartRef.current && dragCurrentRef.current) {
-        const rect = normalizeRect(dragStartRef.current, dragCurrentRef.current);
-        drawSingleItem(
-          ctx,
-          {
-            id: 'preview',
-            kind: 'rect',
-            color: paintColor,
-            strokeWidth: brushSize,
-            opacity: 1,
-            rect,
-          },
-          scale
-        );
-      } else if (
-        (tool === 'brush' || tool === 'highlight') &&
-        activeStrokeRef.current &&
-        activeStrokeRef.current.length > 0
-      ) {
-        drawSingleItem(
-          ctx,
-          {
-            id: 'preview',
-            kind: tool,
-            color: paintColor,
-            strokeWidth: brushSize,
-            opacity: tool === 'highlight' ? 0.38 : 1,
-            points: activeStrokeRef.current,
-          },
-          scale
-        );
-      }
-    }
   }, [
-    cssWidth,
-    cssHeight,
-    dpr,
+    targetW,
+    targetH,
+    effDpr,
     meta.widthPt,
-    meta.heightPt,
     elements,
     edits,
+    deletedSet,
+    hintPaths,
     tool,
     showElementBoxes,
     showDeletedOutlines,
     eraseFill,
-    hoverTarget,
-    paintColor,
-    brushSize,
     renderedVersion,
     canBatchApply,
     batchAnchor,
   ]);
 
   useEffect(() => {
-    paintOverlay();
-  }, [paintOverlay]);
+    paintStaticEdits();
+  }, [paintStaticEdits]);
+
+  // Layer 2: Lightweight transient interaction layer (hover box, live drag box, active single stroke)
+  const paintInteraction = useCallback(() => {
+    const overlay = interactionCanvasRef.current;
+    if (!overlay) return;
+
+    if (overlay.width !== targetW || overlay.height !== targetH) {
+      overlay.width = targetW;
+      overlay.height = targetH;
+    }
+
+    const ctx = overlay.getContext('2d');
+    if (!ctx) return;
+
+    ctx.clearRect(0, 0, overlay.width, overlay.height);
+    const scale = targetW / Math.max(1, meta.widthPt);
+
+    // 1. Hovered element highlight
+    if (hoverTarget && tool === 'delete-element' && !isDeleteMarqueeRef.current) {
+      const { bbox } = hoverTarget;
+      ctx.save();
+      if ((hoverTarget.kind === 'element' && hoverTarget.deleted) || hoverTarget.kind === 'region') {
+        ctx.fillStyle = 'rgba(15, 118, 110, 0.14)';
+        ctx.strokeStyle = 'rgba(15, 118, 110, 0.9)';
+      } else {
+        ctx.fillStyle = 'rgba(185, 28, 28, 0.14)';
+        ctx.strokeStyle = 'rgba(185, 28, 28, 0.9)';
+      }
+      ctx.lineWidth = Math.max(1.5, effDpr * 1.4);
+      ctx.fillRect(bbox.x * scale, bbox.y * scale, bbox.width * scale, bbox.height * scale);
+      ctx.strokeRect(bbox.x * scale, bbox.y * scale, bbox.width * scale, bbox.height * scale);
+      ctx.restore();
+    }
+
+    // 2. Live drag preview
+    if (!isPointerDownRef.current) return;
+
+    if (
+      tool === 'delete-element' &&
+      isDeleteMarqueeRef.current &&
+      dragStartRef.current &&
+      dragCurrentRef.current
+    ) {
+      const rect = clampBBox(
+        normalizeRect(dragStartRef.current, dragCurrentRef.current),
+        meta.widthPt,
+        meta.heightPt
+      );
+
+      if (marqueeHitsRef.current.length > 0) {
+        ctx.save();
+        ctx.beginPath();
+        for (let i = 0; i < marqueeHitsRef.current.length; i += 1) {
+          const el = marqueeHitsRef.current[i];
+          ctx.rect(
+            el.bbox.x * scale,
+            el.bbox.y * scale,
+            el.bbox.width * scale,
+            el.bbox.height * scale
+          );
+        }
+        ctx.fillStyle = 'rgba(185, 28, 28, 0.2)';
+        ctx.strokeStyle = 'rgba(185, 28, 28, 0.95)';
+        ctx.lineWidth = Math.max(1.5, effDpr * 1.4);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      ctx.save();
+      ctx.fillStyle = 'rgba(185, 28, 28, 0.06)';
+      ctx.fillRect(rect.x * scale, rect.y * scale, rect.width * scale, rect.height * scale);
+      ctx.strokeStyle = 'rgba(185, 28, 28, 0.85)';
+      ctx.lineWidth = Math.max(1.25, effDpr);
+      ctx.setLineDash([5, 3]);
+      ctx.strokeRect(rect.x * scale, rect.y * scale, rect.width * scale, rect.height * scale);
+      ctx.restore();
+    } else if (tool === 'erase-region' && dragStartRef.current && dragCurrentRef.current) {
+      const rect = normalizeRect(dragStartRef.current, dragCurrentRef.current);
+      ctx.save();
+      ctx.fillStyle = eraseFill === 'auto' ? 'rgba(185, 28, 28, 0.15)' : eraseFill;
+      ctx.globalAlpha = eraseFill === 'auto' ? 1 : 0.72;
+      ctx.fillRect(rect.x * scale, rect.y * scale, rect.width * scale, rect.height * scale);
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = 'rgba(185, 28, 28, 0.9)';
+      ctx.lineWidth = Math.max(1.5, effDpr);
+      ctx.setLineDash([5, 3]);
+      ctx.strokeRect(rect.x * scale, rect.y * scale, rect.width * scale, rect.height * scale);
+      ctx.restore();
+    } else if (tool === 'rect' && dragStartRef.current && dragCurrentRef.current) {
+      const rect = normalizeRect(dragStartRef.current, dragCurrentRef.current);
+      drawSingleItem(
+        ctx,
+        {
+          id: 'preview',
+          kind: 'rect',
+          color: paintColor,
+          strokeWidth: brushSize,
+          opacity: 1,
+          rect,
+        },
+        scale
+      );
+    } else if (
+      (tool === 'brush' || tool === 'highlight') &&
+      activeStrokeRef.current &&
+      activeStrokeRef.current.length > 0
+    ) {
+      drawSingleItem(
+        ctx,
+        {
+          id: 'preview',
+          kind: tool,
+          color: paintColor,
+          strokeWidth: brushSize,
+          opacity: tool === 'highlight' ? 0.38 : 1,
+          points: activeStrokeRef.current,
+        },
+        scale
+      );
+    }
+  }, [
+    targetW,
+    targetH,
+    effDpr,
+    meta.widthPt,
+    meta.heightPt,
+    tool,
+    hoverTarget,
+    eraseFill,
+    paintColor,
+    brushSize,
+  ]);
+
+  useEffect(() => {
+    paintInteraction();
+  }, [paintInteraction]);
 
   // Allow pressing Escape mid-drag to cancel marquee selection or active stroke without committing
   useEffect(() => {
@@ -338,11 +484,11 @@ export const PdfWorkspaceCanvas: React.FC<PdfWorkspaceCanvasProps> = ({
       dragStartRef.current = null;
       dragCurrentRef.current = null;
       activeStrokeRef.current = null;
-      paintOverlay();
+      paintInteraction();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [paintOverlay]);
+  }, [paintInteraction]);
 
   const eventToPagePoint = (e: React.PointerEvent<HTMLCanvasElement>): Point => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -361,8 +507,12 @@ export const PdfWorkspaceCanvas: React.FC<PdfWorkspaceCanvasProps> = ({
           const bbox = getDrawingBBox(d);
           if (bbox) {
             const label =
-              d.kind === 'rect' ? '点击删除色块遮挡' : d.kind === 'highlight' ? '点击删除荧光标注' : '点击删除涂画笔迹';
-            return { kind: 'drawing', drawing: d, bbox, label };
+              d.kind === 'rect'
+                ? '点击删除色块遮挡'
+                : d.kind === 'highlight'
+                  ? '点击删除荧光标注'
+                  : '点击删除涂画笔迹';
+            return { key: `drw:${d.id}`, kind: 'drawing', drawing: d, bbox, label };
           }
         }
       }
@@ -374,21 +524,29 @@ export const PdfWorkspaceCanvas: React.FC<PdfWorkspaceCanvasProps> = ({
           const label = r.batchId
             ? '点击恢复此批量擦除（所有关联页）'
             : '点击撤销此框选擦除';
-          return { kind: 'region', region: r, bbox: r.bbox, label };
+          return { key: `reg:${r.id}:${r.batchId ?? ''}`, kind: 'region', region: r, bbox: r.bbox, label };
         }
       }
 
-      // 3. Original PDF elements — prefer smallest area so text/stamp on top of background wins
-      const deletedSet = new Set(edits.deletedElementIds);
-      const candidates = elements.filter((el) => pointInBBox(pt, el.bbox, 2 / zoom));
+      // 3. Original PDF elements via O(1) 2D spatial grid index
+      const candidates = spatialIndex.queryPoint(pt, 2 / zoom);
       if (candidates.length > 0) {
-        candidates.sort((a, b) => a.bbox.width * a.bbox.height - b.bbox.width * b.bbox.height);
-        const top = candidates[0];
+        let top = candidates[0];
+        let minArea = top.bbox.width * top.bbox.height;
+        for (let i = 1; i < candidates.length; i += 1) {
+          const c = candidates[i];
+          const area = c.bbox.width * c.bbox.height;
+          if (area < minArea) {
+            minArea = area;
+            top = c;
+          }
+        }
         const isDeleted = deletedSet.has(top.id);
         const isBatch = isDeleted && Boolean(edits.deletedElementBatches?.[top.id]);
         const prefix = isBatch ? '点击恢复整批删除' : isDeleted ? '点击恢复' : '点击删除';
         const kindLabel = top.kind === 'image' ? top.label : `文字：${top.label}`;
         return {
+          key: `el:${top.id}:${isDeleted ? 1 : 0}:${isBatch ? 1 : 0}`,
           kind: 'element',
           element: top,
           deleted: isDeleted,
@@ -399,7 +557,33 @@ export const PdfWorkspaceCanvas: React.FC<PdfWorkspaceCanvasProps> = ({
 
       return null;
     },
-    [edits.drawings, edits.erasedRegions, edits.deletedElementIds, edits.deletedElementBatches, elements, zoom]
+    [
+      edits.drawings,
+      edits.erasedRegions,
+      edits.deletedElementBatches,
+      deletedSet,
+      spatialIndex,
+      zoom,
+    ]
+  );
+
+  const updateHoverDeduped = useCallback((next: HoverTarget | null) => {
+    setHoverTarget((prev) => {
+      if (prev === null && next === null) return prev;
+      if (prev !== null && next !== null && prev.key === next.key) return prev;
+      return next;
+    });
+  }, []);
+
+  const scheduleInteractionFrame = useCallback(
+    (work: () => void) => {
+      if (moveRafRef.current !== null) return;
+      moveRafRef.current = window.requestAnimationFrame(() => {
+        moveRafRef.current = null;
+        work();
+      });
+    },
+    []
   );
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -408,7 +592,11 @@ export const PdfWorkspaceCanvas: React.FC<PdfWorkspaceCanvasProps> = ({
 
     if (tool === 'select') return;
 
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic events without active pointerId
+    }
     isPointerDownRef.current = true;
 
     if (tool === 'delete-element') {
@@ -422,35 +610,47 @@ export const PdfWorkspaceCanvas: React.FC<PdfWorkspaceCanvasProps> = ({
     } else if (tool === 'brush' || tool === 'highlight') {
       activeStrokeRef.current = [pt];
     }
-    paintOverlay();
+    paintInteraction();
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (edits.deleted) return;
     const pt = eventToPagePoint(e);
+    pendingMovePtRef.current = pt;
 
     if (tool === 'delete-element') {
       if (!isPointerDownRef.current) {
-        setHoverTarget(findHitTarget(pt));
+        scheduleInteractionFrame(() => {
+          const latest = pendingMovePtRef.current;
+          if (!latest || isPointerDownRef.current) return;
+          updateHoverDeduped(findHitTarget(latest));
+        });
         return;
       }
+
       if (dragStartRef.current) {
         dragCurrentRef.current = pt;
-        const distPx = Math.hypot(pt.x - dragStartRef.current.x, pt.y - dragStartRef.current.y) * zoom;
+        const distPx =
+          Math.hypot(pt.x - dragStartRef.current.x, pt.y - dragStartRef.current.y) * zoom;
         if (!isDeleteMarqueeRef.current && distPx >= 4) {
           isDeleteMarqueeRef.current = true;
-          setHoverTarget(null);
+          updateHoverDeduped(null);
         }
         if (isDeleteMarqueeRef.current) {
-          const rect = clampBBox(
-            normalizeRect(dragStartRef.current, pt),
-            meta.widthPt,
-            meta.heightPt
-          );
-          const hits = hitTestElementsByMarquee(rect, elements, new Set(edits.deletedElementIds));
-          marqueeHitsRef.current = hits;
-          setMarqueeBadge({ rect, count: hits.length });
-          paintOverlay();
+          scheduleInteractionFrame(() => {
+            if (!isPointerDownRef.current || !isDeleteMarqueeRef.current || !dragStartRef.current || !dragCurrentRef.current) {
+              return;
+            }
+            const rect = clampBBox(
+              normalizeRect(dragStartRef.current, dragCurrentRef.current),
+              meta.widthPt,
+              meta.heightPt
+            );
+            const hits = spatialIndex.queryMarquee(rect, deletedSet);
+            marqueeHitsRef.current = hits;
+            setMarqueeBadge({ rect, count: hits.length });
+            paintInteraction();
+          });
         }
       }
       return;
@@ -460,14 +660,18 @@ export const PdfWorkspaceCanvas: React.FC<PdfWorkspaceCanvasProps> = ({
 
     if (tool === 'erase-region' || tool === 'rect') {
       dragCurrentRef.current = pt;
-      paintOverlay();
+      scheduleInteractionFrame(() => {
+        if (isPointerDownRef.current) paintInteraction();
+      });
     } else if (tool === 'brush' || tool === 'highlight') {
       const pts = activeStrokeRef.current;
       if (!pts) return;
       const prev = pts[pts.length - 1];
       if (Math.hypot(pt.x - prev.x, pt.y - prev.y) >= 0.8) {
         pts.push(pt);
-        paintOverlay();
+        scheduleInteractionFrame(() => {
+          if (isPointerDownRef.current) paintInteraction();
+        });
       }
     }
   };
@@ -475,6 +679,11 @@ export const PdfWorkspaceCanvas: React.FC<PdfWorkspaceCanvasProps> = ({
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!isPointerDownRef.current) return;
     isPointerDownRef.current = false;
+
+    if (moveRafRef.current !== null) {
+      window.cancelAnimationFrame(moveRafRef.current);
+      moveRafRef.current = null;
+    }
 
     try {
       e.currentTarget.releasePointerCapture(e.pointerId);
@@ -491,7 +700,7 @@ export const PdfWorkspaceCanvas: React.FC<PdfWorkspaceCanvasProps> = ({
           meta.widthPt,
           meta.heightPt
         );
-        const hits = hitTestElementsByMarquee(rect, elements, new Set(edits.deletedElementIds));
+        const hits = spatialIndex.queryMarquee(rect, deletedSet);
         isDeleteMarqueeRef.current = false;
         marqueeHitsRef.current = [];
         setMarqueeBadge(null);
@@ -517,11 +726,15 @@ export const PdfWorkspaceCanvas: React.FC<PdfWorkspaceCanvasProps> = ({
             onDeleteElements([target.element]);
             onNotify(`已删除：${target.element.label}`);
           }
-          setHoverTarget(null);
+          updateHoverDeduped(null);
         }
       }
     } else if (tool === 'erase-region' && dragStartRef.current && dragCurrentRef.current) {
-      const rect = clampBBox(normalizeRect(dragStartRef.current, dragCurrentRef.current), meta.widthPt, meta.heightPt);
+      const rect = clampBBox(
+        normalizeRect(dragStartRef.current, dragCurrentRef.current),
+        meta.widthPt,
+        meta.heightPt
+      );
       if (rect.width >= 3 && rect.height >= 3) {
         onAddEraseRegion({
           id: createId('erase'),
@@ -530,7 +743,11 @@ export const PdfWorkspaceCanvas: React.FC<PdfWorkspaceCanvasProps> = ({
         });
       }
     } else if (tool === 'rect' && dragStartRef.current && dragCurrentRef.current) {
-      const rect = clampBBox(normalizeRect(dragStartRef.current, dragCurrentRef.current), meta.widthPt, meta.heightPt);
+      const rect = clampBBox(
+        normalizeRect(dragStartRef.current, dragCurrentRef.current),
+        meta.widthPt,
+        meta.heightPt
+      );
       if (rect.width >= 3 && rect.height >= 3) {
         onAddDrawing({
           id: createId('rect'),
@@ -558,12 +775,17 @@ export const PdfWorkspaceCanvas: React.FC<PdfWorkspaceCanvasProps> = ({
     dragStartRef.current = null;
     dragCurrentRef.current = null;
     activeStrokeRef.current = null;
-    paintOverlay();
+    paintInteraction();
   };
 
   const handlePointerCancel = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!isPointerDownRef.current) return;
     isPointerDownRef.current = false;
+
+    if (moveRafRef.current !== null) {
+      window.cancelAnimationFrame(moveRafRef.current);
+      moveRafRef.current = null;
+    }
 
     try {
       e.currentTarget.releasePointerCapture(e.pointerId);
@@ -577,7 +799,7 @@ export const PdfWorkspaceCanvas: React.FC<PdfWorkspaceCanvasProps> = ({
     dragStartRef.current = null;
     dragCurrentRef.current = null;
     activeStrokeRef.current = null;
-    paintOverlay();
+    paintInteraction();
   };
 
   const cursorClass =
@@ -588,9 +810,7 @@ export const PdfWorkspaceCanvas: React.FC<PdfWorkspaceCanvasProps> = ({
         : 'cursor-crosshair';
 
   const anchorBox =
-    canBatchApply && batchAnchor && !marqueeBadge
-      ? batchAnchor.bbox
-      : null;
+    canBatchApply && batchAnchor && !marqueeBadge ? batchAnchor.bbox : null;
 
   const anchorFloatPos = anchorBox
     ? (() => {
@@ -615,7 +835,12 @@ export const PdfWorkspaceCanvas: React.FC<PdfWorkspaceCanvasProps> = ({
         style={{ width: `${cssWidth}px`, height: `${cssHeight}px` }}
       />
       <canvas
-        ref={overlayCanvasRef}
+        ref={staticEditsCanvasRef}
+        className="static-edits-canvas"
+        style={{ width: `${cssWidth}px`, height: `${cssHeight}px` }}
+      />
+      <canvas
+        ref={interactionCanvasRef}
         className={`overlay-canvas ${cursorClass}`}
         style={{ width: `${cssWidth}px`, height: `${cssHeight}px` }}
         onPointerDown={handlePointerDown}
@@ -623,8 +848,9 @@ export const PdfWorkspaceCanvas: React.FC<PdfWorkspaceCanvasProps> = ({
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerCancel}
         onPointerLeave={() => {
+          pendingMovePtRef.current = null;
           if (tool === 'delete-element' && !isPointerDownRef.current) {
-            setHoverTarget(null);
+            updateHoverDeduped(null);
           }
         }}
       />

@@ -79,8 +79,137 @@ export function getDrawingBBox(drawing: DrawingItem): BBox | null {
 }
 
 /**
- * Samples the surrounding pixels around a bounding box on a rendered canvas
- * and returns a median hex background color so erased text blends cleanly.
+ * Downscaled in-memory RGBA pixel buffer captured via a single `getImageData` call
+ * per rendered page. Eliminates thousands of synchronous 1x1 `getImageData` calls
+ * during interactive redraws while keeping visible canvases GPU-accelerated.
+ */
+export interface PagePixelSnapshot {
+  readonly data: Uint8ClampedArray;
+  readonly width: number;
+  readonly height: number;
+  readonly scaleX: number;
+  readonly scaleY: number;
+  readonly colorCache: Map<string, string>;
+}
+
+let sharedSamplerCanvas: HTMLCanvasElement | null = null;
+let sharedSamplerCtx: CanvasRenderingContext2D | null = null;
+
+const MAX_SNAPSHOT_LONG_EDGE = 768;
+
+export function createPagePixelSnapshot(
+  sourceCanvas: HTMLCanvasElement,
+  pageWidthPt: number,
+  pageHeightPt: number
+): PagePixelSnapshot | null {
+  if (sourceCanvas.width <= 0 || sourceCanvas.height <= 0) return null;
+
+  const maxSide = Math.max(sourceCanvas.width, sourceCanvas.height);
+  const downRatio = maxSide > MAX_SNAPSHOT_LONG_EDGE ? MAX_SNAPSHOT_LONG_EDGE / maxSide : 1;
+  const snapW = Math.max(1, Math.round(sourceCanvas.width * downRatio));
+  const snapH = Math.max(1, Math.round(sourceCanvas.height * downRatio));
+
+  if (!sharedSamplerCanvas) {
+    sharedSamplerCanvas = document.createElement('canvas');
+    sharedSamplerCtx = sharedSamplerCanvas.getContext('2d', { willReadFrequently: true });
+  }
+  if (!sharedSamplerCanvas || !sharedSamplerCtx) return null;
+
+  if (sharedSamplerCanvas.width !== snapW || sharedSamplerCanvas.height !== snapH) {
+    sharedSamplerCanvas.width = snapW;
+    sharedSamplerCanvas.height = snapH;
+  }
+
+  sharedSamplerCtx.clearRect(0, 0, snapW, snapH);
+  sharedSamplerCtx.drawImage(sourceCanvas, 0, 0, snapW, snapH);
+  const imgData = sharedSamplerCtx.getImageData(0, 0, snapW, snapH);
+
+  return {
+    data: imgData.data,
+    width: snapW,
+    height: snapH,
+    scaleX: snapW / Math.max(1, pageWidthPt),
+    scaleY: snapH / Math.max(1, pageHeightPt),
+    colorCache: new Map<string, string>(),
+  };
+}
+
+function medianChannel(samples: number[], channelOffset: 0 | 1 | 2, count: number): number {
+  const vals = new Array<number>(count);
+  for (let i = 0; i < count; i += 1) {
+    vals[i] = samples[i * 3 + channelOffset];
+  }
+  vals.sort((a, b) => a - b);
+  return vals[Math.floor(count / 2)];
+}
+
+function formatRgbHex(r: number, g: number, b: number): string {
+  // Only snap virtually pure white so subtle tinted table cards (#f9fafa) blend seamlessly
+  if (r >= 253 && g >= 253 && b >= 253) return '#ffffff';
+  return `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b.toString(16).padStart(2, '0')}`;
+}
+
+/**
+ * Fast O(1) in-memory background color sampler with memoization by element/region key.
+ */
+export function sampleBackgroundFromSnapshot(
+  snapshot: PagePixelSnapshot,
+  bboxPt: BBox,
+  cacheKey?: string
+): string {
+  const key =
+    cacheKey ??
+    `${Math.round(bboxPt.x * 2)},${Math.round(bboxPt.y * 2)},${Math.round(bboxPt.width * 2)},${Math.round(bboxPt.height * 2)}`;
+  const cached = snapshot.colorCache.get(key);
+  if (cached !== undefined) return cached;
+
+  const { data, width, height, scaleX, scaleY } = snapshot;
+  const padX = Math.max(1, Math.round(3 * scaleX));
+  const padY = Math.max(1, Math.round(3 * scaleY));
+
+  const x0 = Math.max(0, Math.floor(bboxPt.x * scaleX - padX));
+  const y0 = Math.max(0, Math.floor(bboxPt.y * scaleY - padY));
+  const x1 = Math.min(width - 1, Math.ceil((bboxPt.x + bboxPt.width) * scaleX + padX));
+  const y1 = Math.min(height - 1, Math.ceil((bboxPt.y + bboxPt.height) * scaleY + padY));
+
+  const stepX = Math.max(1, Math.floor((x1 - x0) / 10));
+  const stepY = Math.max(1, Math.floor((y1 - y0) / 6));
+
+  // Packed RGB triples [r0, g0, b0, r1, g1, b1, ...]
+  const samples: number[] = [];
+  const pushPixel = (px: number, py: number) => {
+    const off = (py * width + px) * 4;
+    if (data[off + 3] > 200) {
+      samples.push(data[off], data[off + 1], data[off + 2]);
+    }
+  };
+
+  for (let x = x0; x <= x1; x += stepX) {
+    pushPixel(x, y0);
+    pushPixel(x, y1);
+  }
+  for (let y = y0; y <= y1; y += stepY) {
+    pushPixel(x0, y);
+    pushPixel(x1, y);
+  }
+
+  const count = samples.length / 3;
+  const hex =
+    count === 0
+      ? '#ffffff'
+      : formatRgbHex(
+          medianChannel(samples, 0, count),
+          medianChannel(samples, 1, count),
+          medianChannel(samples, 2, count)
+        );
+
+  snapshot.colorCache.set(key, hex);
+  return hex;
+}
+
+/**
+ * Fallback sampler when only a raw CanvasRenderingContext2D is provided.
+ * Reads the bounding ring via a single sub-rect `getImageData` instead of 36 1x1 calls.
  */
 export function sampleBackgroundColor(
   ctx: CanvasRenderingContext2D,
@@ -89,47 +218,43 @@ export function sampleBackgroundColor(
   canvasHeight: number
 ): string {
   const pad = 3;
-  const samples: [number, number, number][] = [];
   const x0 = Math.max(0, Math.floor(bboxPx.x - pad));
   const y0 = Math.max(0, Math.floor(bboxPx.y - pad));
   const x1 = Math.min(canvasWidth - 1, Math.ceil(bboxPx.x + bboxPx.width + pad));
   const y1 = Math.min(canvasHeight - 1, Math.ceil(bboxPx.y + bboxPx.height + pad));
+  const rw = x1 - x0 + 1;
+  const rh = y1 - y0 + 1;
+  if (rw <= 0 || rh <= 0) return '#ffffff';
 
-  const coords: [number, number][] = [];
-  const stepX = Math.max(1, Math.floor((x1 - x0) / 10));
-  const stepY = Math.max(1, Math.floor((y1 - y0) / 6));
-
-  for (let x = x0; x <= x1; x += stepX) {
-    coords.push([x, y0], [x, y1]);
-  }
-  for (let y = y0; y <= y1; y += stepY) {
-    coords.push([x0, y], [x1, y]);
-  }
-
-  for (const [x, y] of coords) {
-    try {
-      const data = ctx.getImageData(x, y, 1, 1).data;
-      if (data[3] > 200) {
-        samples.push([data[0], data[1], data[2]]);
+  try {
+    const { data } = ctx.getImageData(x0, y0, rw, rh);
+    const stepX = Math.max(1, Math.floor((rw - 1) / 10));
+    const stepY = Math.max(1, Math.floor((rh - 1) / 6));
+    const samples: number[] = [];
+    const pushLocal = (lx: number, ly: number) => {
+      const off = (ly * rw + lx) * 4;
+      if (data[off + 3] > 200) {
+        samples.push(data[off], data[off + 1], data[off + 2]);
       }
-    } catch {
-      // Ignore out-of-bounds read
+    };
+    for (let lx = 0; lx < rw; lx += stepX) {
+      pushLocal(lx, 0);
+      pushLocal(lx, rh - 1);
     }
+    for (let ly = 0; ly < rh; ly += stepY) {
+      pushLocal(0, ly);
+      pushLocal(rw - 1, ly);
+    }
+    const count = samples.length / 3;
+    if (count === 0) return '#ffffff';
+    return formatRgbHex(
+      medianChannel(samples, 0, count),
+      medianChannel(samples, 1, count),
+      medianChannel(samples, 2, count)
+    );
+  } catch {
+    return '#ffffff';
   }
-
-  if (samples.length === 0) return '#ffffff';
-
-  const pickMedian = (idx: 0 | 1 | 2) => {
-    const vals = samples.map((s) => s[idx]).sort((a, b) => a - b);
-    return vals[Math.floor(vals.length / 2)];
-  };
-
-  const r = pickMedian(0);
-  const g = pickMedian(1);
-  const b = pickMedian(2);
-  // Only snap virtually pure white so subtle tinted table cards (#f9fafa) blend seamlessly
-  if (r >= 253 && g >= 253 && b >= 253) return '#ffffff';
-  return `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b.toString(16).padStart(2, '0')}`;
 }
 
 export function hexToRgbNormalized(hex: string): { r: number; g: number; b: number } {

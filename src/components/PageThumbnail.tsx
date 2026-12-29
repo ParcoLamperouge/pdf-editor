@@ -1,86 +1,127 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useCallback, useEffect, useRef } from 'react';
 import { RotateCcw, Trash2 } from 'lucide-react';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import type { PageEdits, PageMeta, PdfElement } from '../types/editor';
+import { hasPageModifications } from '../types/editor';
 import { renderPageEdits } from '../pdf/canvasRender';
-import { renderPdfPageToCanvas } from '../pdf/pdfService';
+import type { CachedThumbnailEntry } from '../pdf/pdfService';
+import {
+  ensureThumbnailBitmap,
+  getCachedThumbnail,
+  isAbortOrCancelError,
+} from '../pdf/pdfService';
 
-interface PageThumbnailProps {
+export interface PageThumbnailProps {
   doc: PDFDocumentProxy;
   meta: PageMeta;
   edits: PageEdits;
   elements: PdfElement[];
   isActive: boolean;
   eraseFillDefault: string;
-  onSelect: () => void;
-  onToggleDelete: () => void;
+  onSelectPage: (pageNumber: number) => void;
+  onToggleDeletePage: (pageNumber: number) => void;
 }
 
 const THUMB_WIDTH = 152;
 
-export const PageThumbnail: React.FC<PageThumbnailProps> = ({
+function PageThumbnailInner({
   doc,
   meta,
   edits,
   elements,
   isActive,
   eraseFillDefault,
-  onSelect,
-  onToggleDelete,
-}) => {
-  const baseCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  onSelectPage,
+  onToggleDeletePage,
+}: PageThumbnailProps) {
   const displayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const cachedEntryRef = useRef<CachedThumbnailEntry | null>(null);
 
-  const scale = THUMB_WIDTH / Math.max(1, meta.widthPt);
   const modCount =
     edits.deletedElementIds.length + edits.erasedRegions.length + edits.drawings.length;
 
-  useEffect(() => {
-    let cancelled = false;
-    const base = document.createElement('canvas');
-    baseCanvasRef.current = base;
+  const paintThumb = useCallback(
+    (entry: CachedThumbnailEntry | null) => {
+      const target = displayCanvasRef.current;
+      if (!target || !entry) return;
 
-    renderPdfPageToCanvas(doc, meta.pageNumber, base, scale * Math.min(2, window.devicePixelRatio || 1))
-      .then(() => {
-        if (cancelled) return;
-        const target = displayCanvasRef.current;
-        if (!target) return;
-        target.width = base.width;
-        target.height = base.height;
-        const ctx = target.getContext('2d');
-        if (!ctx) return;
-        ctx.drawImage(base, 0, 0);
-        const effScale = base.width / Math.max(1, meta.widthPt);
-        const baseCtx = base.getContext('2d', { willReadFrequently: true });
-        renderPageEdits(ctx, baseCtx, elements, edits, effScale, base.width, base.height, {
-          showDeletedOutlines: false,
-          defaultEraseFill: eraseFillDefault,
-        });
+      if (target.width !== entry.width || target.height !== entry.height) {
+        target.width = entry.width;
+        target.height = entry.height;
+      }
+
+      const ctx = target.getContext('2d');
+      if (!ctx) return;
+
+      ctx.clearRect(0, 0, target.width, target.height);
+      ctx.drawImage(entry.bitmap, 0, 0);
+
+      if (hasPageModifications(edits)) {
+        const effScale = entry.width / Math.max(1, meta.widthPt);
+        renderPageEdits(
+          ctx,
+          entry.snapshot,
+          elements,
+          edits,
+          effScale,
+          entry.width,
+          entry.height,
+          {
+            showDeletedOutlines: false,
+            defaultEraseFill: eraseFillDefault,
+          }
+        );
+      }
+    },
+    [edits, elements, meta.widthPt, eraseFillDefault]
+  );
+
+  // Load or hit cached thumbnail bitmap via background priority queue
+  useEffect(() => {
+    const immediate = getCachedThumbnail(doc, meta.pageNumber);
+    if (immediate) {
+      cachedEntryRef.current = immediate;
+      paintThumb(immediate);
+      return undefined;
+    }
+
+    const controller = new AbortController();
+    const dpr = Math.min(2, typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1);
+    const targetPxW = Math.max(64, Math.round(THUMB_WIDTH * dpr));
+
+    ensureThumbnailBitmap(doc, meta, targetPxW, controller.signal)
+      .then((entry) => {
+        if (controller.signal.aborted) return;
+        cachedEntryRef.current = entry;
+        paintThumb(entry);
       })
-      .catch(() => {
-        // Ignore cancelled render tasks when swapping PDFs
+      .catch((err) => {
+        if (!isAbortOrCancelError(err)) {
+          console.warn(`Thumbnail render failed on page ${meta.pageNumber}:`, err);
+        }
       });
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [doc, meta.pageNumber, meta.widthPt, scale]);
+    // Note: paintThumb updates are handled by the dedicated overlay effect below
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [doc, meta]);
 
+  // Re-composite cached bitmap + edits ONLY when this page's edits or elements actually change
   useEffect(() => {
-    const base = baseCanvasRef.current;
-    const target = displayCanvasRef.current;
-    if (!base || !target || base.width === 0) return;
-    const ctx = target.getContext('2d');
-    if (!ctx) return;
-    ctx.clearRect(0, 0, target.width, target.height);
-    ctx.drawImage(base, 0, 0);
-    const effScale = base.width / Math.max(1, meta.widthPt);
-    const baseCtx = base.getContext('2d', { willReadFrequently: true });
-    renderPageEdits(ctx, baseCtx, elements, edits, effScale, base.width, base.height, {
-      showDeletedOutlines: false,
-      defaultEraseFill: eraseFillDefault,
-    });
-  }, [edits, elements, meta.widthPt, eraseFillDefault]);
+    if (cachedEntryRef.current) {
+      paintThumb(cachedEntryRef.current);
+    }
+  }, [paintThumb]);
+
+  const handleSelect = useCallback(() => {
+    onSelectPage(meta.pageNumber);
+  }, [onSelectPage, meta.pageNumber]);
+
+  const handleToggleDelete = useCallback(() => {
+    onToggleDeletePage(meta.pageNumber);
+  }, [onToggleDeletePage, meta.pageNumber]);
 
   return (
     <div
@@ -90,11 +131,14 @@ export const PageThumbnail: React.FC<PageThumbnailProps> = ({
       <button
         type="button"
         className="thumb-select-btn"
-        onClick={onSelect}
+        onClick={handleSelect}
         aria-label={`切换到第 ${meta.pageNumber} 页${edits.deleted ? '（已标记删除）' : ''}`}
         aria-current={isActive ? 'page' : undefined}
       >
-        <div className="thumb-canvas-wrap">
+        <div
+          className="thumb-canvas-wrap"
+          style={{ aspectRatio: `${meta.widthPt} / ${meta.heightPt}` }}
+        >
           <canvas ref={displayCanvasRef} />
           {edits.deleted && <div className="thumb-deleted-badge">已删除</div>}
         </div>
@@ -114,7 +158,7 @@ export const PageThumbnail: React.FC<PageThumbnailProps> = ({
           <button
             type="button"
             className={`thumb-action-btn${edits.deleted ? ' is-restore' : ''}`}
-            onClick={onToggleDelete}
+            onClick={handleToggleDelete}
             aria-label={edits.deleted ? `恢复第 ${meta.pageNumber} 页` : `删除第 ${meta.pageNumber} 页`}
             title={edits.deleted ? '恢复此页' : '删除此页'}
           >
@@ -124,4 +168,6 @@ export const PageThumbnail: React.FC<PageThumbnailProps> = ({
       </div>
     </div>
   );
-};
+}
+
+export const PageThumbnail = React.memo(PageThumbnailInner);

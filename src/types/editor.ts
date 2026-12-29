@@ -137,6 +137,8 @@ export const EMPTY_PAGE_EDITS: PageEdits = {
   drawings: [],
 };
 
+export const EMPTY_PDF_ELEMENTS: PdfElement[] = [];
+
 export function hasPageModifications(edits: PageEdits | undefined): boolean {
   if (!edits) return false;
   return (

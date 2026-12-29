@@ -1,5 +1,6 @@
 import type { BBox, DrawingItem, PageEdits, PdfElement, Point } from '../types/editor';
-import { sampleBackgroundColor } from '../utils/geometry';
+import type { PagePixelSnapshot } from '../utils/geometry';
+import { sampleBackgroundColor, sampleBackgroundFromSnapshot } from '../utils/geometry';
 
 function traceSmoothPath(ctx: CanvasRenderingContext2D, points: Point[], scale: number): void {
   if (points.length === 0) return;
@@ -55,32 +56,42 @@ export function drawSingleItem(
   ctx.restore();
 }
 
+export type PixelSampleSource = PagePixelSnapshot | CanvasRenderingContext2D | null;
+
+function isPixelSnapshot(source: PixelSampleSource): source is PagePixelSnapshot {
+  return Boolean(source && 'data' in source && 'colorCache' in source);
+}
+
 export function resolveEraseColor(
-  baseCtx: CanvasRenderingContext2D | null,
+  sampleSource: PixelSampleSource,
   bboxPt: BBox,
   scale: number,
   fillMode: string,
   canvasWidth: number,
-  canvasHeight: number
+  canvasHeight: number,
+  cacheKey?: string
 ): string {
   if (fillMode && fillMode !== 'auto') return fillMode;
-  if (!baseCtx) return '#ffffff';
+  if (!sampleSource) return '#ffffff';
+  if (isPixelSnapshot(sampleSource)) {
+    return sampleBackgroundFromSnapshot(sampleSource, bboxPt, cacheKey);
+  }
   const scaled: BBox = {
     x: bboxPt.x * scale,
     y: bboxPt.y * scale,
     width: bboxPt.width * scale,
     height: bboxPt.height * scale,
   };
-  return sampleBackgroundColor(baseCtx, scaled, canvasWidth, canvasHeight);
+  return sampleBackgroundColor(sampleSource, scaled, canvasWidth, canvasHeight);
 }
 
 /**
  * Draws all committed redactions (deleted elements, erased regions, and user drawings)
- * onto a target context. When `showEditHints` is false, output matches the exported PDF pixel-for-pixel.
+ * onto a target context. Uses O(1) cached memory snapshot sampling when provided.
  */
 export function renderPageEdits(
   targetCtx: CanvasRenderingContext2D,
-  baseCtxForSampling: CanvasRenderingContext2D | null,
+  sampleSource: PixelSampleSource,
   elements: PdfElement[],
   edits: PageEdits,
   scale: number,
@@ -93,76 +104,98 @@ export function renderPageEdits(
 ): void {
   const showDeletedOutlines = options?.showDeletedOutlines ?? false;
   const defaultEraseFill = options?.defaultEraseFill ?? 'auto';
-  const deletedSet = new Set(edits.deletedElementIds);
 
   // 1. Deleted original elements (text & images)
-  for (const el of elements) {
-    if (!deletedSet.has(el.id)) continue;
-    const fill = resolveEraseColor(
-      baseCtxForSampling,
-      el.bbox,
-      scale,
-      defaultEraseFill,
-      canvasWidth,
-      canvasHeight
-    );
+  if (edits.deletedElementIds.length > 0 && elements.length > 0) {
+    const deletedSet = new Set(edits.deletedElementIds);
     const pad = 1.2;
+
     targetCtx.save();
-    targetCtx.fillStyle = fill;
-    targetCtx.fillRect(
-      (el.bbox.x - pad) * scale,
-      (el.bbox.y - pad) * scale,
-      (el.bbox.width + pad * 2) * scale,
-      (el.bbox.height + pad * 2) * scale
-    );
+    for (let i = 0; i < elements.length; i += 1) {
+      const el = elements[i];
+      if (!deletedSet.has(el.id)) continue;
+      const fill = resolveEraseColor(
+        sampleSource,
+        el.bbox,
+        scale,
+        defaultEraseFill,
+        canvasWidth,
+        canvasHeight,
+        el.id
+      );
+      targetCtx.fillStyle = fill;
+      targetCtx.fillRect(
+        (el.bbox.x - pad) * scale,
+        (el.bbox.y - pad) * scale,
+        (el.bbox.width + pad * 2) * scale,
+        (el.bbox.height + pad * 2) * scale
+      );
+    }
+
     if (showDeletedOutlines) {
+      targetCtx.beginPath();
+      for (let i = 0; i < elements.length; i += 1) {
+        const el = elements[i];
+        if (!deletedSet.has(el.id)) continue;
+        targetCtx.rect(
+          (el.bbox.x - pad) * scale + 0.5,
+          (el.bbox.y - pad) * scale + 0.5,
+          (el.bbox.width + pad * 2) * scale - 1,
+          (el.bbox.height + pad * 2) * scale - 1
+        );
+      }
       targetCtx.strokeStyle = 'rgba(15, 118, 110, 0.55)';
       targetCtx.lineWidth = 1;
       targetCtx.setLineDash([4, 3]);
-      targetCtx.strokeRect(
-        (el.bbox.x - pad) * scale + 0.5,
-        (el.bbox.y - pad) * scale + 0.5,
-        (el.bbox.width + pad * 2) * scale - 1,
-        (el.bbox.height + pad * 2) * scale - 1
-      );
+      targetCtx.stroke();
     }
     targetCtx.restore();
   }
 
   // 2. Manual marquee erased regions
-  for (const region of edits.erasedRegions) {
-    const fill = resolveEraseColor(
-      baseCtxForSampling,
-      region.bbox,
-      scale,
-      region.fill,
-      canvasWidth,
-      canvasHeight
-    );
+  if (edits.erasedRegions.length > 0) {
     targetCtx.save();
-    targetCtx.fillStyle = fill;
-    targetCtx.fillRect(
-      region.bbox.x * scale,
-      region.bbox.y * scale,
-      region.bbox.width * scale,
-      region.bbox.height * scale
-    );
+    for (let i = 0; i < edits.erasedRegions.length; i += 1) {
+      const region = edits.erasedRegions[i];
+      const fill = resolveEraseColor(
+        sampleSource,
+        region.bbox,
+        scale,
+        region.fill,
+        canvasWidth,
+        canvasHeight,
+        region.id
+      );
+      targetCtx.fillStyle = fill;
+      targetCtx.fillRect(
+        region.bbox.x * scale,
+        region.bbox.y * scale,
+        region.bbox.width * scale,
+        region.bbox.height * scale
+      );
+    }
+
     if (showDeletedOutlines) {
+      targetCtx.beginPath();
+      for (let i = 0; i < edits.erasedRegions.length; i += 1) {
+        const region = edits.erasedRegions[i];
+        targetCtx.rect(
+          region.bbox.x * scale + 0.5,
+          region.bbox.y * scale + 0.5,
+          region.bbox.width * scale - 1,
+          region.bbox.height * scale - 1
+        );
+      }
       targetCtx.strokeStyle = 'rgba(15, 118, 110, 0.55)';
       targetCtx.lineWidth = 1;
       targetCtx.setLineDash([4, 3]);
-      targetCtx.strokeRect(
-        region.bbox.x * scale + 0.5,
-        region.bbox.y * scale + 0.5,
-        region.bbox.width * scale - 1,
-        region.bbox.height * scale - 1
-      );
+      targetCtx.stroke();
     }
     targetCtx.restore();
   }
 
   // 3. User drawings (brush, highlight, solid rect)
-  for (const item of edits.drawings) {
-    drawSingleItem(targetCtx, item, scale);
+  for (let i = 0; i < edits.drawings.length; i += 1) {
+    drawSingleItem(targetCtx, edits.drawings[i], scale);
   }
 }
