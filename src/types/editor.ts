@@ -71,7 +71,8 @@ export type BatchAnchor =
   | {
       kind: 'element';
       sourcePage: number;
-      element: PdfElement;
+      elements: PdfElement[];
+      bbox: BBox;
       eraseFill: string;
     }
   | {

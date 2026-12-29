@@ -155,12 +155,25 @@ export const BatchEraseDialog: React.FC<BatchEraseDialogProps> = ({
   const anchorSummary = useMemo(() => {
     if (!anchor) return '';
     if (anchor.kind === 'element') {
-      const kindText = anchor.element.kind === 'image' ? '图片元素' : '文字元素';
-      return `第 ${anchor.sourcePage} 页 · ${kindText}「${anchor.element.label}」`;
+      if (anchor.elements.length === 1) {
+        const el = anchor.elements[0];
+        const kindText = el.kind === 'image' ? '图片元素' : '文字元素';
+        return `第 ${anchor.sourcePage} 页 · ${kindText}「${el.label}」`;
+      }
+      const firstLabel = anchor.elements[0]?.label ?? '';
+      return `第 ${anchor.sourcePage} 页 · 已选 ${anchor.elements.length} 个元素（「${firstLabel}」等）`;
     }
     const w = Math.round(anchor.bbox.width);
     const h = Math.round(anchor.bbox.height);
     return `第 ${anchor.sourcePage} 页 · 框选区域（${w} × ${h} pt）`;
+  }, [anchor]);
+
+  const elementKindSummary = useMemo(() => {
+    if (!anchor || anchor.kind !== 'element') return '文字/图片';
+    const hasText = anchor.elements.some((el) => el.kind === 'text');
+    const hasImg = anchor.elements.some((el) => el.kind === 'image');
+    if (hasText && hasImg) return '文字与图片';
+    return hasImg ? '图片' : '文字';
   }, [anchor]);
 
   return (
@@ -237,7 +250,7 @@ export const BatchEraseDialog: React.FC<BatchEraseDialogProps> = ({
                         匹配各页同位置元素（推荐）
                       </span>
                       <p className="mode-desc">
-                        自动识别目标页相同位置的同类{anchor.element.kind === 'image' ? '图片' : '文字'}并删除；若某页该位置空白则自动跳过，不污染页面。
+                        自动识别目标页相同位置的同类{elementKindSummary}并删除；若某页该位置空白则自动跳过，不污染页面。
                       </p>
                     </div>
                   </label>

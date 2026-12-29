@@ -51,6 +51,7 @@ import {
 } from './types/editor';
 import {
   buildTargetEraseBBox,
+  getUnionBBox,
   isNearSameBBox,
   matchElementsByReferenceElement,
   matchElementsInRegion,
@@ -409,10 +410,18 @@ export default function App() {
     if (currentEdits.deleted) return null;
 
     if (batchAnchor.kind === 'element') {
-      const id = batchAnchor.element.id;
-      if (!currentEdits.deletedElementIds.includes(id)) return null;
-      if (currentEdits.deletedElementBatches?.[id]) return null;
-      return batchAnchor;
+      const activeUnbatched = batchAnchor.elements.filter(
+        (el) =>
+          currentEdits.deletedElementIds.includes(el.id) &&
+          !currentEdits.deletedElementBatches?.[el.id]
+      );
+      if (activeUnbatched.length === 0) return null;
+      if (activeUnbatched.length === batchAnchor.elements.length) return batchAnchor;
+      return {
+        ...batchAnchor,
+        elements: activeUnbatched,
+        bbox: getUnionBBox(activeUnbatched.map((el) => el.bbox)),
+      };
     }
 
     const region = currentEdits.erasedRegions.find((r) => r.id === batchAnchor.regionId);
@@ -507,14 +516,17 @@ export default function App() {
     [commitEdits, notify, activePage]
   );
 
-  const deleteElement = useCallback(
-    (element: PdfElement) => {
+  const deleteElements = useCallback(
+    (items: PdfElement[]) => {
+      if (items.length === 0) return;
       commitEdits((prev) => {
         const cur = prev[activePage] ?? { ...EMPTY_PAGE_EDITS };
-        if (cur.deletedElementIds.includes(element.id)) return prev;
+        const existing = new Set(cur.deletedElementIds);
+        const toAdd = items.map((el) => el.id).filter((id) => !existing.has(id));
+        if (toAdd.length === 0) return prev;
         prev[activePage] = {
           ...cur,
-          deletedElementIds: [...cur.deletedElementIds, element.id],
+          deletedElementIds: [...cur.deletedElementIds, ...toAdd],
         };
         return prev;
       });
@@ -522,7 +534,8 @@ export default function App() {
         setBatchAnchor({
           kind: 'element',
           sourcePage: activePage,
-          element,
+          elements: items,
+          bbox: getUnionBBox(items.map((el) => el.bbox)),
           eraseFill: activeEraseFill,
         });
       }
@@ -553,9 +566,17 @@ export default function App() {
         };
         return prev;
       });
-      setBatchAnchor((cur) =>
-        cur && cur.kind === 'element' && cur.element.id === elementId ? null : cur
-      );
+      setBatchAnchor((cur) => {
+        if (!cur || cur.kind !== 'element') return cur;
+        const remaining = cur.elements.filter((el) => el.id !== elementId);
+        if (remaining.length === 0) return null;
+        if (remaining.length === cur.elements.length) return cur;
+        return {
+          ...cur,
+          elements: remaining,
+          bbox: getUnionBBox(remaining.map((el) => el.bbox)),
+        };
+      });
       notify(targetEl ? `已恢复：${targetEl.label}` : '已恢复该元素');
     },
     [editsByPage, activePage, elementsByPage, commitEdits, notify]
@@ -675,7 +696,7 @@ export default function App() {
         }
 
         if (strategy === 'erase-region') {
-          const rawBox = anchor.kind === 'element' ? anchor.element.bbox : anchor.bbox;
+          const rawBox = anchor.bbox;
           const padPt = anchor.kind === 'element' ? 1.2 : 0;
           const fill = anchor.kind === 'element' ? activeEraseFill : anchor.fill;
 
@@ -711,12 +732,13 @@ export default function App() {
           commitEdits((prev) => {
             const srcCur = prev[anchor.sourcePage] ?? { ...EMPTY_PAGE_EDITS };
             if (anchor.kind === 'element') {
+              const nextBatches = { ...(srcCur.deletedElementBatches ?? {}) };
+              for (const el of anchor.elements) {
+                nextBatches[el.id] = batchId;
+              }
               prev[anchor.sourcePage] = {
                 ...srcCur,
-                deletedElementBatches: {
-                  ...(srcCur.deletedElementBatches ?? {}),
-                  [anchor.element.id]: batchId,
-                },
+                deletedElementBatches: nextBatches,
               };
             } else {
               prev[anchor.sourcePage] = {
@@ -782,10 +804,20 @@ export default function App() {
 
         for (const pageNo of targetPages) {
           const candidates = resolvedElements[pageNo] ?? [];
-          const matched =
-            anchor.kind === 'element'
-              ? matchElementsByReferenceElement(anchor.element, candidates)
-              : matchElementsInRegion(anchor.bbox, candidates);
+          let matched: PdfElement[] = [];
+          if (anchor.kind === 'element') {
+            const seen = new Set<string>();
+            for (const srcEl of anchor.elements) {
+              for (const hit of matchElementsByReferenceElement(srcEl, candidates)) {
+                if (!seen.has(hit.id)) {
+                  seen.add(hit.id);
+                  matched.push(hit);
+                }
+              }
+            }
+          } else {
+            matched = matchElementsInRegion(anchor.bbox, candidates);
+          }
 
           if (matched.length === 0) continue;
           const existingSet = new Set(editsByPage[pageNo]?.deletedElementIds ?? []);
@@ -812,12 +844,13 @@ export default function App() {
         commitEdits((prev) => {
           const srcCur = prev[anchor.sourcePage] ?? { ...EMPTY_PAGE_EDITS };
           if (anchor.kind === 'element') {
+            const nextBatches = { ...(srcCur.deletedElementBatches ?? {}) };
+            for (const el of anchor.elements) {
+              nextBatches[el.id] = batchId;
+            }
             prev[anchor.sourcePage] = {
               ...srcCur,
-              deletedElementBatches: {
-                ...(srcCur.deletedElementBatches ?? {}),
-                [anchor.element.id]: batchId,
-              },
+              deletedElementBatches: nextBatches,
             };
           } else if (sourceRegionMatches.length > 0) {
             const existingSet = new Set(srcCur.deletedElementIds);
@@ -1287,7 +1320,7 @@ export default function App() {
               {tool === 'delete-element'
                 ? extractingPage === activePage
                   ? '正在识别本页文字与图片元素...'
-                  : `已识别 ${currentElements.length} 个元素 · 点击删除或恢复`
+                  : `已识别 ${currentElements.length} 个元素 · 点击或框选删除，点击已删项可恢复`
                 : '按住拖动框选任意敏感区域（印章、二维码、表格、签名）一键擦除'}
             </span>
           </>
@@ -1387,36 +1420,38 @@ export default function App() {
 
         <main className="canvas-stage">
           <div ref={scrollAreaRef} className="canvas-scroll">
-            {currentMeta && (
-              <PdfWorkspaceCanvas
-                doc={pdfDoc}
-                meta={currentMeta}
-                edits={currentEdits}
-                elements={currentElements}
-                zoom={zoom}
-                tool={tool}
-                paintColor={paintColor}
-                brushSize={brushSize}
-                eraseFill={activeEraseFill}
-                showElementBoxes={showElementBoxes}
-                showDeletedOutlines={showDeletedOutlines}
-                batchAnchor={validBatchAnchor}
-                canBatchApply={Boolean(validBatchAnchor)}
-                onRestorePage={() => togglePageDeleted(activePage)}
-                onDeleteElement={deleteElement}
-                onRestoreElement={restoreElement}
-                onAddEraseRegion={addEraseRegion}
-                onRemoveEraseRegion={removeEraseRegion}
-                onAddDrawing={addDrawing}
-                onRemoveDrawing={removeDrawing}
-                onOpenBatchDialog={() => {
-                  setBatchError(null);
-                  setBatchDialogOpen(true);
-                }}
-                onDismissBatchAnchor={() => setBatchAnchor(null)}
-                onNotify={notify}
-              />
-            )}
+            <div className="canvas-scroll-content">
+              {currentMeta && (
+                <PdfWorkspaceCanvas
+                  doc={pdfDoc}
+                  meta={currentMeta}
+                  edits={currentEdits}
+                  elements={currentElements}
+                  zoom={zoom}
+                  tool={tool}
+                  paintColor={paintColor}
+                  brushSize={brushSize}
+                  eraseFill={activeEraseFill}
+                  showElementBoxes={showElementBoxes}
+                  showDeletedOutlines={showDeletedOutlines}
+                  batchAnchor={validBatchAnchor}
+                  canBatchApply={Boolean(validBatchAnchor)}
+                  onRestorePage={() => togglePageDeleted(activePage)}
+                  onDeleteElements={deleteElements}
+                  onRestoreElement={restoreElement}
+                  onAddEraseRegion={addEraseRegion}
+                  onRemoveEraseRegion={removeEraseRegion}
+                  onAddDrawing={addDrawing}
+                  onRemoveDrawing={removeDrawing}
+                  onOpenBatchDialog={() => {
+                    setBatchError(null);
+                    setBatchDialogOpen(true);
+                  }}
+                  onDismissBatchAnchor={() => setBatchAnchor(null)}
+                  onNotify={notify}
+                />
+              )}
+            </div>
           </div>
 
           <footer className="statusbar">

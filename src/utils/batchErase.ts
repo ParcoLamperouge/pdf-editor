@@ -115,6 +115,58 @@ export function expandBBox(box: BBox, padX: number, padY = padX): BBox {
   };
 }
 
+export function getUnionBBox(boxes: BBox[]): BBox {
+  if (boxes.length === 0) {
+    return { x: 0, y: 0, width: 0, height: 0 };
+  }
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const b of boxes) {
+    if (b.x < minX) minX = b.x;
+    if (b.y < minY) minY = b.y;
+    if (b.x + b.width > maxX) maxX = b.x + b.width;
+    if (b.y + b.height > maxY) maxY = b.y + b.height;
+  }
+  return {
+    x: minX,
+    y: minY,
+    width: Math.max(0, maxX - minX),
+    height: Math.max(0, maxY - minY),
+  };
+}
+
+/**
+ * Hit-tests undeleted PDF elements during an interactive marquee drag in "delete-element" mode.
+ * Any intersecting text element is immediately selected; oversized background images are ignored
+ * unless the marquee covers at least 25% of the image area.
+ */
+export function hitTestElementsByMarquee(
+  marquee: BBox,
+  elements: PdfElement[],
+  deletedIds: ReadonlySet<string>
+): PdfElement[] {
+  if (marquee.width < 1 || marquee.height < 1) return [];
+  const marqueeArea = Math.max(1, marquee.width * marquee.height);
+
+  return elements.filter((el) => {
+    if (deletedIds.has(el.id)) return false;
+    const interArea = getIntersectionArea(marquee, el.bbox);
+    if (interArea <= 0) return false;
+
+    if (el.kind === 'text') {
+      return true;
+    }
+
+    const elArea = Math.max(1, el.bbox.width * el.bbox.height);
+    if (elArea > marqueeArea * 2.5 && interArea / elArea < 0.25) {
+      return false;
+    }
+    return true;
+  });
+}
+
 /**
  * Finds elements on a target page that sit at the same position and share the same kind
  * as a reference element from the source page.
